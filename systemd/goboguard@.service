@@ -1,0 +1,14 @@
+[Unit]
+Description=Goboguard tunnel for %I
+After=network-online.target nss-lookup.target
+Wants=network-online.target nss-lookup.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/goboguard-quick up %i
+ExecStop=/usr/local/libexec/goboguard-quick down %i
+Environment=WG_ENDPOINT_RESOLUTION_RETRIES=infinity
+
+[Install]
+WantedBy=multi-user.target

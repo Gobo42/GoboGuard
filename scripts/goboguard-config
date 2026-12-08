@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Generate server.conf/client.conf in the current directory, without starting a tunnel."""
+import argparse
+import base64
+from contextlib import ExitStack
+import fcntl
+import ipaddress
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+LIMIT = 16 * 1024 * 1024
+INTERFACE_KEYS = {"privatekey", "address", "listenport", "mtu", "dns", "table",
+                  "fwmark", "saveconfig", "preup", "postup", "predown", "postdown"}
+PEER_KEYS = {"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"}
+REPEATED = {"address", "allowedips", "dns", "preup", "postup", "predown", "postdown"}
+
+
+def wg(command, value=None):
+    try:
+        result = subprocess.run(["wg", command], input=value, text=True,
+                                capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        raise ValueError("wireguard-tools is required and must accept the key material") from None
+    return result.stdout.strip()
+
+
+def credential(value):
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        raise ValueError("Invalid credential encoding") from None
+    if len(raw) != 32 or not any(raw):
+        raise ValueError("Credentials must be nonzero 32-byte base64 values")
+    return base64.b64encode(raw).decode()
+
+
+def port(value):
+    if not str(value).isascii() or not str(value).isdecimal() or not 1 <= int(value) <= 65535:
+        raise ValueError("UDP port must be between 1 and 65535")
+    return int(value)
+
+
+def address(value):
+    try:
+        if "/" not in value:
+            raise ValueError
+        result = ipaddress.ip_interface(value)
+        first, last = host_bounds(result.network)
+        if not first <= int(result.ip) <= last or result.ip.is_unspecified or result.ip.is_multicast:
+            raise ValueError
+        return result
+    except ValueError:
+        raise ValueError("Use a usable tunnel address with a subnet prefix, such as 10.66.0.1/24") from None
+
+
+def host(value):
+    if not value or any(c.isspace() for c in value) or any(c in value for c in "#;/[]"):
+        raise ValueError("Use a public IP address or hostname, without a port")
+    try:
+        ip = ipaddress.ip_address(value)
+        if ip.is_unspecified or ip.is_multicast:
+            raise ValueError("Use a reachable unicast server address")
+        return str(ip)
+    except ValueError:
+        if ":" in value or re.fullmatch(r"[0-9.]+", value):
+            raise ValueError("Invalid server IP address") from None
+    if len(value) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                  for label in value.rstrip(".").split(".")):
+        raise ValueError("Invalid server hostname")
+    return value
+
+
+def endpoint(value):
+    match = re.fullmatch(r"(?:\[([^\]]+)\]|([^:]+)):(\d+)", value)
+    if not match:
+        raise ValueError("Use server-hostname:port or [IPv6-address]:port for --endpoint")
+    name = host(match[1] or match[2])
+    return ("[" + name + "]" if ":" in name else name) + ":" + str(port(match[3]))
+
+
+def host_bounds(network):
+    lower, upper = int(network.network_address), int(network.broadcast_address)
+    if network.prefixlen < network.max_prefixlen - 1:
+        lower += 1
+        if network.version == 4:
+            upper -= 1
+    return lower, upper
+
+
+def allocate(interface, own, reserved):
+    candidate, last = host_bounds(interface.network)
+    blocks = [(int(a), int(a)) for a in own if a.version == interface.version]
+    blocks += [(int(n.network_address), int(n.broadcast_address))
+               for n in reserved if n.version == interface.version]
+    for start, end in sorted(blocks):
+        if start <= candidate <= end:
+            candidate = end + 1
+        if candidate > last:
+            break
+    if candidate > last:
+        raise ValueError("The server subnet has no unassigned usable client address")
+    return interface.network.network_address.__class__(candidate)
+
+
+def snapshot(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as incoming:
+        info = os.fstat(incoming.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(path.name + " must be a regular file with no hard links")
+        data = incoming.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            raise ValueError(path.name + " exceeds the configuration size limit")
+        if signature(info) != signature(os.fstat(incoming.fileno())) or signature(info) != signature(path.lstat()):
+            raise ValueError(path.name + " changed while reading")
+        return data, info
+
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+            info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class Config:
+    def __init__(self, path, saved):
+        self.path, self.saved = path, saved
+        try:
+            self.text = saved[0].decode("utf-8")
+        except UnicodeError:
+            raise ValueError(path.name + " must be UTF-8") from None
+        if "\0" in self.text:
+            raise ValueError("NUL bytes are not allowed")
+        self.interface, self.peers = {}, []
+        section = None
+        for line in self.text.split("\n"):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.lower() == "[interface]" and section is None:
+                section = self.interface
+                allowed = INTERFACE_KEYS
+                continue
+            if line.lower() == "[peer]" and section is not None:
+                section = {}
+                self.peers.append(section)
+                allowed = PEER_KEYS
+                continue
+            key, sep, value = line.partition("=")
+            key, value = key.strip().lower(), value.strip()
+            if section is None or not sep or key not in allowed or not value or (key in section and key not in REPEATED):
+                raise ValueError(path.name + " contains an invalid, duplicate or unsupported setting")
+            section.setdefault(key, []).append(value)
+        self.private = credential(self.one(self.interface, "privatekey"))
+        self.public = wg("pubkey", self.private + "\n")
+        self.addresses = []
+        try:
+            for value in self.interface.get("address", []):
+                self.addresses.extend(ipaddress.ip_interface(v.strip()) for v in value.split(","))
+            for peer in self.peers:
+                peer["publickey"] = [credential(self.one(peer, "publickey"))]
+                peer["presharedkey"] = [credential(self.one(peer, "presharedkey"))]
+                peer["networks"] = [ipaddress.ip_network(v.strip(), strict=False)
+                                    for value in peer.get("allowedips", []) for v in value.split(",")]
+                if not peer["networks"]:
+                    raise ValueError
+                if "endpoint" in peer:
+                    peer["endpoint"] = [endpoint(self.one(peer, "endpoint"))]
+                elif path.name == "client.conf":
+                    raise ValueError
+        except ValueError:
+            raise ValueError(path.name + " has invalid addresses or peer credentials/settings") from None
+        publics = [self.one(p, "publickey") for p in self.peers]
+        psks = [self.one(p, "presharedkey") for p in self.peers]
+        endpoints = [self.one(p, "endpoint") for p in self.peers if "endpoint" in p]
+        if self.public in publics or len(set(publics)) != len(publics) or len(set(psks)) != len(psks):
+            raise ValueError(path.name + " has duplicate identities or pair PSKs")
+        if path.name == "client.conf" and len(set(endpoints)) != len(endpoints):
+            raise ValueError("client.conf has duplicate server endpoints")
+        for key in ("listenport", "mtu"):
+            if key in self.interface:
+                value = self.one(self.interface, key)
+                if not value.isascii() or not value.isdecimal() or not 0 < int(value) <= 65535:
+                    raise ValueError("Invalid " + key)
+        if "saveconfig" in self.interface and self.one(self.interface, "saveconfig") not in ("true", "false"):
+            raise ValueError("Invalid SaveConfig")
+        if "table" in self.interface:
+            value = self.one(self.interface, "table")
+            if value not in ("auto", "off") and not (value.isascii() and value.isdecimal() and int(value) <= 0xffffffff):
+                raise ValueError("Invalid Table")
+        if "fwmark" in self.interface:
+            value = self.one(self.interface, "fwmark")
+            if value != "off":
+                try:
+                    base = 0 if value.lower().startswith(("0x", "0o", "0b")) else 8 if value.startswith("0") else 10
+                    if not value.isascii() or not 0 <= int(value, base) <= 0xffffffff:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("Invalid FwMark") from None
+        for peer in self.peers:
+            if "persistentkeepalive" in peer:
+                value = self.one(peer, "persistentkeepalive")
+                if value != "off" and not (value.isascii() and value.isdecimal() and int(value) <= 65535):
+                    raise ValueError("Invalid PersistentKeepalive")
+
+    @staticmethod
+    def one(section, key):
+        values = section.get(key, [])
+        if len(values) != 1:
+            raise ValueError("Missing or ambiguous " + key)
+        return values[0]
+
+    def append_peer(self, public, psk, allowed, remote=None):
+        newline = "\r\n" if "\r\n" in self.text else "\n"
+        lines = ["", "[Peer]", "PublicKey = " + public, "PresharedKey = " + psk,
+                 "AllowedIPs = " + allowed]
+        if remote:
+            lines.append("Endpoint = " + remote)
+        prefix = self.text if self.text.endswith(("\n", "\r")) else self.text + newline
+        return prefix + newline.join(lines) + newline
+
+
+def answer(value, label, parse, option, interactive, default=None):
+    if value is not None:
+        return parse(value)
+    if not interactive:
+        if default is not None:
+            return parse(default)
+        raise ValueError("Missing " + label.lower() + "; supply " + option + " (or run interactively)")
+    while True:
+        text = input(label + (" [" + str(default) + "]" if default is not None else "") + ": ").strip()
+        try:
+            return parse(text if text else str(default) if default is not None else "")
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+
+
+def get_endpoint(value, listen, interactive):
+    if value is not None:
+        return endpoint(value)
+    name = answer(None, "Server public IP or hostname", host, "--endpoint HOST:PORT", interactive)
+    number = answer(None, "Server public UDP port", port, "--endpoint HOST:PORT", interactive, listen)
+    return endpoint(("[" + name + "]" if ":" in name else name) + ":" + str(number))
+
+
+def server_text(private, interface, listen):
+    return ("# Goboguard server; configuration file mode 0640.\n"
+            "# Edit Address/prefix before generating clients; run this tool again.\n"
+            "# Set Role = server in /etc/wireguard/goboguard.conf on this system.\n"
+            "[Interface]\nPrivateKey = " + private + "\nAddress = " + str(interface) +
+            "\nListenPort = " + str(listen) + "\nMTU = 1500\n")
+
+
+def fresh_psk(config):
+    used = {Config.one(p, "presharedkey") for p in config.peers}
+    for _ in range(16):
+        key = credential(wg("genpsk"))
+        if key not in used:
+            return key
+    raise ValueError("Could not generate a unique pair PSK")
+
+
+def verify_pair(server, client):
+    sp = [p for p in server.peers if Config.one(p, "publickey") == client.public]
+    cp = [p for p in client.peers if Config.one(p, "publickey") == server.public]
+    if len(sp) != 1 or len(cp) != 1 or Config.one(sp[0], "presharedkey") != Config.one(cp[0], "presharedkey"):
+        raise ValueError("Existing files do not form a matching pair; neither was changed")
+    for s in server.addresses:
+        for c in client.addresses:
+            if (s.version == c.version and s.ip != c.ip and c.ip in s.network
+                    and any(c.ip in n for n in sp[0]["networks"] if n.version == c.version)
+                    and any(s.ip in n for n in cp[0]["networks"] if n.version == s.version)):
+                return
+    raise ValueError("Existing pair has inconsistent tunnel addresses/routes; neither file was changed")
+
+
+def publish(changes, saved, directory):
+    staged, identities, backups = {}, {}, {}
+    keep = set()
+
+    def stage(data):
+        fd, name = tempfile.mkstemp(prefix=".goboguard-config-", dir=".")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                os.fchmod(out.fileno(), 0o640)
+                out.flush()
+                os.fsync(out.fileno())
+            return Path(name)
+        except BaseException:
+            os.unlink(name)
+            raise
+
+    def owned(path, info):
+        try:
+            return os.path.samestat(path.lstat(), info)
+        except FileNotFoundError:
+            return False
+
+    try:
+        for path, data in changes.items():
+            staged[path] = stage(data)
+            identities[path] = staged[path].stat()
+            if saved[path]:
+                backups[path] = stage(saved[path][0])
+        for path, previous in saved.items():
+            current = snapshot(path)
+            if ((current is None) != (previous is None)
+                    or current is not None and (current[0] != previous[0] or signature(current[1]) != signature(previous[1]))):
+                raise ValueError(path.name + " changed before publication; refusing to overwrite")
+        # Publish the missing file first; the existing profile changes last.
+        for path in sorted(changes, key=lambda p: saved[p] is not None):
+            if saved[path] is None:
+                os.link(staged[path], path)
+            else:
+                os.replace(staged[path], path)
+        os.fsync(directory)
+    except BaseException:
+        for path, info in identities.items():
+            if not owned(path, info):
+                continue
+            if saved[path] is None:
+                try:
+                    path.unlink()
+                except OSError:
+                    print("Could not remove partial file " + str(path) + "; inspect before rerunning", file=sys.stderr)
+            else:
+                try:
+                    os.replace(backups[path], path)
+                except OSError:
+                    keep.add(backups[path])
+                    print("Recovery copy retained at " + str(backups[path]), file=sys.stderr)
+        raise
+    finally:
+        for path in [*staged.values(), *backups.values()]:
+            if path not in keep:
+                path.unlink(missing_ok=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Requires Python 3.11+ and wireguard-tools. Files contain credentials; move them securely.")
+    parser.add_argument("--endpoint", help="server public IP/hostname and UDP port, e.g. vpn.example.net:443")
+    parser.add_argument("--server-address", help="server tunnel address/prefix, or select an existing server subnet")
+    parser.add_argument("--listen-port", type=port, help="new server UDP listen port (default 443)")
+    parser.add_argument("--non-interactive", action="store_true", help="fail instead of prompting for missing answers")
+    args = parser.parse_args(argv)
+    interactive = sys.stdin.isatty() and not args.non_interactive
+    with ExitStack() as stack:
+        directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another config generator is running in this directory") from None
+        server_path, client_path = Path("server.conf"), Path("client.conf")
+        saved = {p: snapshot(p) for p in (server_path, client_path)}
+        server = Config(server_path, saved[server_path]) if saved[server_path] else None
+        client = Config(client_path, saved[client_path]) if saved[client_path] else None
+        if server and client:
+            verify_pair(server, client)
+            print("Both files already form a matching pair; no changes.")
+            return
+        if not server and not client:
+            interface = address(args.server_address or "10.66.0.1/24")
+            text = server_text(wg("genkey"), interface, args.listen_port or 443)
+            publish({server_path: text.encode()}, saved, directory)
+            print("Created server.conf only. Edit its Address/prefix, then run again to generate a client.")
+            return
+        if server:
+            if args.server_address:
+                interface = address(args.server_address)
+                if server.addresses and interface not in server.addresses:
+                    raise ValueError("--server-address must select an address/prefix already in server.conf")
+            elif len(server.addresses) == 1:
+                interface = address(str(server.addresses[0]))
+            else:
+                interface = answer(None, "Server tunnel address/prefix to use", address,
+                                   "--server-address", interactive)
+                if server.addresses and interface not in server.addresses:
+                    raise ValueError("Selected address must already be in server.conf")
+            listen = (port(Config.one(server.interface, "listenport")) if "listenport" in server.interface
+                      else answer(args.listen_port, "Server listening UDP port", port,
+                                  "--listen-port", interactive, 443))
+            if args.listen_port is not None and args.listen_port != listen:
+                raise ValueError("--listen-port differs from server.conf; edit that file first")
+            additions = []
+            if not server.addresses:
+                server.addresses = [interface]
+                additions.append("Address = " + str(interface))
+            if "listenport" not in server.interface:
+                additions.append("ListenPort = " + str(listen))
+            if additions:
+                newline = "\r\n" if "\r\n" in server.text else "\n"
+                server.text = re.sub(r"(?im)^(\s*\[interface\][^\n]*\n)",
+                                     lambda m: m[0] + newline.join(additions) + newline,
+                                     server.text, count=1)
+            remote = get_endpoint(args.endpoint, listen, interactive)
+            ip = allocate(interface, [a.ip for a in server.addresses],
+                          [n for p in server.peers for n in p["networks"]])
+            private, psk = wg("genkey"), fresh_psk(server)
+            public = wg("pubkey", private + "\n")
+            client_text = ("# Goboguard client; configuration file mode 0640.\n"
+                           "# Set Role = client in /etc/wireguard/goboguard.conf on this system.\n"
+                           "[Interface]\nPrivateKey = " + private + "\nAddress = " +
+                           str(ip) + "/" + str(ip.max_prefixlen) + "\nMTU = 1500\n")
+            base = Config(client_path, (client_text.encode(), None))
+            changes = {client_path: base.append_peer(server.public, psk, str(interface.ip) + "/" + str(ip.max_prefixlen), remote).encode(),
+                       server_path: server.append_peer(public, psk, str(ip) + "/" + str(ip.max_prefixlen)).encode()}
+        else:
+            interface = answer(args.server_address, "New server tunnel address/prefix", address,
+                               "--server-address", interactive)
+            listen = answer(args.listen_port, "New server listening UDP port", port,
+                            "--listen-port", interactive, 443)
+            remote = get_endpoint(args.endpoint, listen, interactive)
+            candidates = [a for a in client.addresses if a.version == interface.version and a.ip in interface.network]
+            if len(candidates) != 1 or candidates[0].ip == interface.ip:
+                raise ValueError("New server subnet must contain exactly one existing client address, distinct from the server")
+            route = ipaddress.ip_network(str(interface.ip) + "/" + str(interface.max_prefixlen))
+            if any(route in p["networks"] or remote in p.get("endpoint", []) for p in client.peers):
+                raise ValueError("New server host route or endpoint is already assigned to an existing client peer")
+            private, psk = wg("genkey"), fresh_psk(client)
+            base = Config(server_path, (server_text(private, interface, listen).encode(), None))
+            ip = candidates[0].ip
+            changes = {server_path: base.append_peer(client.public, psk, str(ip) + "/" + str(ip.max_prefixlen)).encode(),
+                       client_path: client.append_peer(base.public, psk, str(route), remote).encode()}
+        new_server = Config(server_path, (changes[server_path], None))
+        new_client = Config(client_path, (changes[client_path], None))
+        verify_pair(new_server, new_client)
+        publish(changes, saved, directory)
+        print("Created the missing config and added its peer to the existing config.")
+        print("Move the credential files securely; set Role = server/client in each system's goboguard.conf and validate before starting.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, EOFError, KeyboardInterrupt) as error:
+        print("goboguard-config: " + (str(error) or "cancelled; no incomplete pair published"), file=sys.stderr)
+        sys.exit(1)

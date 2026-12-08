@@ -1,0 +1,13 @@
+wireguard-go
+
+# Distribution artifacts and local agent files.
+/dist/
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.codex/
+.claude/
+.gemini/
+superpowers/

@@ -1,0 +1,14 @@
+# Copy to /etc/wireguard/wg0.conf with owner root:root and mode 0640.
+# Replace every placeholder with base64 WireGuard key material.
+[Interface]
+PrivateKey = REPLACE_WITH_LOCAL_PRIVATE_KEY
+Address = 10.66.0.1/24
+ListenPort = 51820
+MTU = 1500
+
+[Peer]
+PublicKey = REPLACE_WITH_REMOTE_PUBLIC_KEY
+PresharedKey = REPLACE_WITH_UNIQUE_RANDOM_PSK
+AllowedIPs = 10.66.0.2/32
+# Required on the initiating client; set Role=client in goboguard.conf.
+# Endpoint = vpn.example.net:51820
