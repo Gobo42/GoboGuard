@@ -247,6 +247,7 @@ func (device *Device) RoutineReadFromTUN() {
 
 			elem := elems[i]
 			elem.packet = bufs[i][offset : offset+sizes[i]]
+			device.capture("tun.rx", elem.packet, nil)
 
 			// lookup peer
 			var peer *Peer
@@ -270,6 +271,7 @@ func (device *Device) RoutineReadFromTUN() {
 			}
 
 			if peer == nil {
+				device.capture("tun.drop.no_peer", elem.packet, nil)
 				continue
 			}
 			elemsForPeer, ok := elemsByPeer[peer]

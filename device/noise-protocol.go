@@ -795,6 +795,8 @@ func (peer *Peer) BeginSymmetricSession() error {
 		return fmt.Errorf("invalid state for keypair derivation: %v", handshake.state)
 	}
 
+	peer.captureKeys(sendKey, recvKey, isInitiator)
+
 	// zero handshake
 
 	handshake.localKEM.Close()

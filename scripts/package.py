@@ -90,7 +90,7 @@ def archive_name(version, arch, mode):
 
 
 def build_settings(arch, mode):
-    env = dict(os.environ, GOCACHE="/build/cache", GOMODCACHE="/build/mod", GOTMPDIR="/build/tmp", TMPDIR="/build/tmp", GOTOOLCHAIN="go1.26.4", GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
+    env = dict(os.environ, GOCACHE="/build/cache", GOMODCACHE="/build/mod", GOTMPDIR="/build/tmp", TMPDIR="/build/tmp", GOTOOLCHAIN="go1.26.11", GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
     if mode == "classic":
         return ["-tags="], env
     if mode != "hybrid":

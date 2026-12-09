@@ -1,6 +1,6 @@
 # How Goboguard works
 
-This guide explains the implemented Linux 0.2.4 packet flow for operators and
+This guide explains the implemented v0.3.0 outer-v2 packet flow for operators and
 developers. It describes the outer session, inner key exchange, heartbeats,
 replay protection, key rotation and recovery. For settings and commands, see
 the [Configuration guide](configuration.md) and [Operations guide](operations.md).
@@ -36,8 +36,8 @@ The design connects these goals to the following choices:
   safe encryption; they aren't secrets or substitutes for PSK entropy.
 
 Nonce-first framing alone doesn't prove resistance to fingerprinting.
-Admission and reply lengths, a stable admission identifier, traffic timing
-and endpoints remain observable. Resistance to passive classifiers and active
+Handshake lengths vary, but an admission identifier remains linkable within
+one time bucket. Traffic timing, direction and endpoints remain observable. Resistance to passive classifiers and active
 probing hasn't been established by the functional or throughput tests.
 
 ## Two encryption layers
@@ -83,15 +83,18 @@ outer initiation or parallel connection for the same system pair. This role
 restriction doesn't prevent either side from initiating an inner rekey.
 
 Each endpoint has a WireGuard static identity and each pair has a unique
-nonzero PSK. The initial client's 16-byte identifier is the first 16 bytes of
-the full BLAKE2s-256 digest of a domain label and its public key:
+nonzero PSK. The BLAKE2s peer identifier remains available locally; it is no
+longer sent in admissions. Outer v2 derives a separate admission-identifier key
+from the PSK, both identities and the protocol profile:
 
 ```text
-BLAKE2s-256("goboguard/id/v1\0" || client_public_key)[0:16]
+id_key = HKDF-Expand(root, "admission-id", context)
+rid(bucket) = HMAC-SHA256(id_key, "goboguard/rid/v2\0" || be64(bucket))[0:16]
 ```
 
-The label ends in a NUL byte. The identifier isn't a secret or an IP address;
-it lets the listener select configured peer material for authentication.
+The server precomputes identifiers for eligible buckets and uses a bounded
+lookup before verifying the admission HMAC. The identifier changes each bucket,
+but admissions from one client within that bucket remain linkable.
 Linux pair/PSK leases prevent concurrent local instances from using the same
 pair or PSK, including a reversed-role duplicate.
 
@@ -104,31 +107,52 @@ complete four flights:
 sequenceDiagram
     participant C as Client
     participant S as Server
-    C->>S: ADMISSION: nonce, identifier, HMAC
+    C->>S: ADMISSION: nonce, rotating identifier, HMAC, random padding
     S->>C: SERVER_HELLO: nonce, encrypted confirmation and capabilities, tag
     C->>S: CLIENT_FINISH: nonce, encrypted confirmation and capabilities, tag
     S->>C: SERVER_READY: nonce, encrypted confirmation, tag
     Note over C,S: Inner WireGuard exchange and transport use the active outer session
 ```
 
-1. The client adds its per-peer clock correction to Unix epoch seconds and
-   selects a time bucket. It generates a fresh 24-byte nonce and sends a
-   72-byte admission: nonce, 16-byte peer identifier, and 32-byte HMAC-SHA256.
-   The HMAC covers the nonce and bucket using a purpose-derived admission key.
-   Peer identities and the shared protocol profile enter key derivation.
-2. The server checks configured identity, bucket authentication, admission
-   limits and pending-state limits. It generates its own fresh nonce and
-   returns an encrypted SERVER_HELLO with confirmation and capabilities.
-3. The client authenticates the reply and negotiated capabilities, then sends
-   CLIENT_FINISH with its confirmation, capabilities and transcript binding.
-4. The server authenticates the finish and returns SERVER_READY. The client
+1. The client adds its clock correction to Unix epoch seconds, selects a
+   bucket and generates a fresh 24-byte nonce. It sends the nonce, rotating
+   16-byte identifier, 32-byte HMAC and random padding. The HMAC covers the
+   nonce, identifier, bucket and every padding byte.
+2. The server verifies the HMAC before consuming admission rate limits. It
+   rejects used nonces, applies per-peer/global limits and pending-state bounds,
+   then sends an encrypted SERVER_HELLO with confirmation and capabilities.
+3. The client authenticates the reply and sends padded CLIENT_FINISH with its
+   confirmation, capabilities and transcript binding.
+4. The server authenticates FINISH and returns padded SERVER_READY. The client
    authenticates READY before using the established outer transport.
 
-HKDF-SHA256 derives separate admission, confirmation and directional traffic
-keys. The accepted time bucket, both endpoint nonces and authenticated
-transcript bind the initial keys. Neither traffic direction reuses the other's
-key. Retries resend cached wire bytes rather than encrypting a different
-message under an earlier nonce. Deadlines and send limits bound each exchange.
+HKDF-SHA256 uses the context label `goboguard/outer/v2\0` and derives separate
+admission, identifier, confirmation and directional traffic keys. The accepted
+bucket, both nonces and complete authenticated handshake transcript bind the
+session keys. Outer v1 is unsupported; upgrade every endpoint together.
+
+| Flight | Accepted UDP payload size | Padding sent |
+|---|---|---|
+| Admission | 92–456 bytes | Uniform random length from max(20, configured minimum) to configured maximum; random contents. |
+| SERVER_HELLO | 92–456 bytes | Encrypted zero padding; total no larger than the admission it answers. |
+| CLIENT_FINISH | 124–508 bytes | Configured random length of encrypted zero padding. |
+| SERVER_READY | 72–508 bytes | Encrypted zero padding; total no larger than the FINISH it answers. |
+
+Padding lengths are selected independently for each new flight. The encrypted
+flights can select zero bytes. Their padding is zero-filled, appended after the
+frame payload and covered by AEAD authentication. Admission padding is random
+because it is sent outside encryption.
+Cached retransmissions retain the original padding, nonce and ciphertext.
+
+`Establishment.PaddingMinBytes` and `PaddingMaxBytes` default to 0 and 256.
+Send settings need not agree; receive bounds are protocol constants. All four
+flights fit the smallest supported 512-byte outer datagram cap.
+
+Retries resend cached wire bytes. The server never sends timer-driven HELLO
+retries: it answers identical admissions from the pending candidate, bounded by
+the attempt limit. A fresh authenticated admission replaces a pending exchange
+while preserving the committed READY reply. Each server handshake response is
+bounded by the client datagram it answers, in both bytes and packet count.
 
 Peer-profile values must match. Packet-size/reassembly limits negotiate to the
 smaller supported values, while incompatible heartbeat timing or insufficient
@@ -136,7 +160,13 @@ reassembly capacity rejects establishment.
 
 ### What appears on the wire
 
-The initial admission is authenticated cleartext. Subsequent outer datagrams
+The initial admission is authenticated cleartext:
+
+```text
+24-byte nonce | 16-byte rotating identifier | 32-byte HMAC | random padding
+```
+
+Subsequent outer datagrams
 have the following layout:
 
 ```text
@@ -149,7 +179,7 @@ server timestamps and inner packets are inside ciphertext. A normal unpadded
 data frame adds 56 bytes to its inner WireGuard packet. Fragment metadata adds
 another 20 bytes per fragment.
 
-The admission identifier is visible and stable for a client identity. Packet
+The admission identifier is visible and stable within one time bucket. Packet
 lengths, timing, endpoints and burst patterns also remain observable. Outer
 encryption doesn't remove traffic analysis or make the listener invisible.
 
@@ -219,6 +249,12 @@ Admission time checks and packet replay checks are separate:
 - Admission authenticates a quantized Unix-time bucket. At defaults, the
   server checks its current 30-second bucket and one neighboring bucket on
   each side. This is not an exact per-packet wall-clock difference check.
+  Accepted nonces remain in a bounded per-peer cache until their bucket expires;
+  a full cache rejects new admissions. On startup the server rejects admission
+  buckets at or before its startup bucket. With aligned clocks this can defer
+  connection establishment by one bucket plus retry delays (30 seconds by
+  default). The cache is in memory; it is not durable replay protection across
+  restarts or arbitrary wall-clock changes.
 - Active traffic authenticates its frame and enforces a sliding receive
   counter window, defaulting to 8192 packets per generation. It rejects
   duplicates, counters outside the window and invalid generations. Counters

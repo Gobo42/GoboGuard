@@ -2,7 +2,7 @@ export GOCACHE := /build/cache
 export GOMODCACHE := /build/mod
 export GOTMPDIR := /build/tmp
 export TMPDIR := /build/tmp
-export GOTOOLCHAIN := go1.26.4
+export GOTOOLCHAIN := go1.26.11
 export PYTHONPYCACHEPREFIX := /build/goboguard/pycache
 export CGO_ENABLED := 0
 
@@ -28,6 +28,8 @@ test: check-storage
 	python3 scripts/package_test.py
 	python3 scripts/quick_test.py
 	python3 scripts/config_test.py
+	python3 scripts/protocol_vectors.py
+	python3 scripts/protocol_vectors_test.py
 
 vet: check-storage
 	umask 027; go vet -tags="$(BUILD_TAGS)" ./...

@@ -4,14 +4,13 @@ package outer
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/big"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/internal/keyexchange"
 )
 
 type tokenBucket struct {
@@ -46,7 +45,9 @@ type runtimePeer struct {
 	secrets                                            Secrets
 	session                                            *Session
 	client                                             *ClientExchange
-	server                                             *ServerExchange
+	pending, committed                                 *ServerExchange
+	pendingEndpoint, committedEndpoint                 conn.Endpoint
+	admissions                                         map[[24]byte]uint64
 	candidate, endpoint                                conn.Endpoint
 	fragments                                          *reassembler
 	queue                                              *packetQueue
@@ -90,7 +91,6 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 	}
 	seenPeers := make(map[[32]byte]bool)
 	seenPSKs := make(map[[32]byte]bool)
-	seenIDs := make(map[[16]byte]bool)
 	seenEndpoints := make(map[string]bool)
 	for _, p := range policies {
 		client, server := p.Public, local
@@ -100,14 +100,12 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 		if _, err := NewSecrets(client, server, p.PSK, b.config.Profile()); err != nil {
 			return err
 		}
-		id := PeerIdentifier(client)
 		ep := endpointString(p.Endpoint)
-		if seenPeers[p.Public] || seenPSKs[p.PSK] || (b.config.General.Role == "server" && seenIDs[id]) || (b.config.General.Role == "client" && (ep == "" || seenEndpoints[ep])) {
+		if seenPeers[p.Public] || seenPSKs[p.PSK] || (b.config.General.Role == "client" && (ep == "" || seenEndpoints[ep])) {
 			return errors.New("duplicate or incomplete outer peer policy")
 		}
 		seenPeers[p.Public] = true
 		seenPSKs[p.PSK] = true
-		seenIDs[id] = true
 		seenEndpoints[ep] = true
 	}
 	same := b.local == local && b.mtu == mtu && len(policies) == len(b.peers)
@@ -124,6 +122,9 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 	// Charge worst-case fixed per-peer maps, queues, pending flights, heartbeat
 	// records and four replay bitmaps before creating any retained peer state.
 	perPeer := int64(16384) + 4*b.config.Replay.WindowPackets/8 + 2*b.config.Fragmentation.MaxPendingPerPeer*128 + b.config.Recovery.QueueMaxPackets*32 + b.config.Heartbeat.MaxOutstandingBursts*64 + b.config.Heartbeat.MaxPendingResponsesPerPeer*64
+	if b.config.General.Role == "server" {
+		perPeer += 48*b.config.Admission.ReplayCacheEntries + 64*(1+2*b.config.Admission.ClockSkewSeconds/b.config.Admission.TimeBucketSeconds)
+	}
 	charge := int64(len(policies)) * perPeer
 	if charge > b.config.General.MaxStateBytes-262144 {
 		return ErrBudget
@@ -136,10 +137,12 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 	}
 	b.leaseNames = names
 	corrections := make(map[[32]byte]int64)
+	replays := make(map[[32]byte]map[[24]byte]uint64)
 	if b.local == local {
 		for _, policy := range policies {
 			if old := b.peers[policy.Public]; old != nil && old.policy.PSK == policy.PSK {
 				corrections[policy.Public] = old.fudge
+				replays[policy.Public] = old.admissions
 			}
 		}
 	}
@@ -149,13 +152,16 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 		clear(p.policy.PSK[:])
 		clear(p.secrets.admission[:])
 		clear(p.secrets.base[:])
+		clear(p.secrets.idKey[:])
 	}
 	b.budget = NewBudget(b.config.General.MaxStateBytes)
 	if len(policies) > 0 && !b.budget.reserve(charge+262144) {
 		return ErrBudget
 	}
 	b.peers = make(map[[32]byte]*runtimePeer)
-	b.identifiers = make(map[[16]byte]*runtimePeer)
+	b.identifiers = make(map[[16]byte][]admissionCandidate)
+	b.identifierBuckets = make(map[uint64]bool)
+	b.identifierEpoch = -1
 	b.endpoints = make(map[string]*runtimePeer)
 	b.responses = 0
 	b.local = local
@@ -170,9 +176,13 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 		if correction, ok := corrections[policy.Public]; ok {
 			p.fudge = correction
 		}
+		b.captureSecrets(p)
 		b.peers[policy.Public] = p
 		if b.config.General.Role == "server" {
-			b.identifiers[secrets.id] = p
+			p.admissions = replays[policy.Public]
+			if p.admissions == nil {
+				p.admissions = make(map[[24]byte]uint64)
+			}
 		} else {
 			b.endpoints[endpointString(policy.Endpoint)] = p
 		}
@@ -182,14 +192,7 @@ func (b *Bind) Configure(local [32]byte, policies []PeerConfig, mtu int) error {
 }
 
 func (b *Bind) random(lo, hi int64) (int64, error) {
-	if hi < lo {
-		return 0, ErrPacket
-	}
-	n, err := rand.Int(b.rng, big.NewInt(hi-lo+1))
-	if err != nil {
-		return 0, errors.Join(ErrRandom, err)
-	}
-	return n.Int64() + lo, nil
+	return randomInt(b.rng, lo, hi)
 }
 
 func (b *Bind) interval(lo, hi int64) (time.Duration, error) {
@@ -228,7 +231,7 @@ func (b *Bind) emitReady(wire []byte, p *runtimePeer, e *ServerExchange) error {
 	if now < e.committed || now-e.committed >= seconds(b.config.Establishment.TimeoutSeconds) {
 		return ErrExpired
 	}
-	return b.emitSession(wire, p)
+	return b.emit(wire, p.committedEndpoint)
 }
 
 func (b *Bind) emit(wire []byte, ep conn.Endpoint) error {
@@ -236,6 +239,7 @@ func (b *Bind) emit(wire []byte, ep conn.Endpoint) error {
 		return ErrPacket
 	}
 	err := b.raw.Send([][]byte{wire}, ep)
+	b.capture("udp.tx", wire, ep, err)
 	if b.debug != nil {
 		if err != nil {
 			b.debug.sendErrors++
@@ -250,7 +254,7 @@ func (b *Bind) emit(wire []byte, ep conn.Endpoint) error {
 func (b *Bind) pendingCount() int64 {
 	n := int64(0)
 	for _, p := range b.peers {
-		if p.client != nil || (p.server != nil && p.server.state == 0) {
+		if p.client != nil || p.pending != nil {
 			n++
 		}
 	}
@@ -275,14 +279,12 @@ func (b *Bind) start(p *runtimePeer, epoch int64, now time.Duration) {
 }
 
 func (b *Bind) dropPending(p *runtimePeer) {
-	if p.server != nil {
-		p.server.clearSecrets()
+	if p.pending != nil {
+		p.pending.clearSecrets()
 	}
-	if endpointString(p.candidate) != endpointString(p.endpoint) {
-		delete(b.endpoints, endpointString(p.candidate))
-	}
-	p.server = nil
-	p.candidate = nil
+	p.pending = nil
+	p.pendingEndpoint = nil
+	b.syncEndpoints(p)
 }
 
 func (b *Bind) attemptFailed(p *runtimePeer, now time.Duration) {
@@ -308,6 +310,7 @@ func (b *Bind) attemptFailed(p *runtimePeer, now time.Duration) {
 
 func (b *Bind) recoverPeer(p *runtimePeer, now time.Duration, reason string) {
 	b.trace("event=recover reason=%s active=%t queued=%d live_age_ms=%d", reason, p.session != nil, len(p.queue.packets), (now - p.lastLive).Milliseconds())
+	b.captureReset(p, now, reason)
 	if p.policy.Endpoint != nil {
 		p.policy.Endpoint.ClearSrc()
 	}
@@ -330,11 +333,16 @@ func (b *Bind) recoverPeer(p *runtimePeer, now time.Duration, reason string) {
 	if p.client != nil {
 		p.client.clearSecrets()
 	}
-	if p.server != nil {
-		p.server.clearSecrets()
+	for _, e := range []*ServerExchange{p.pending, p.committed} {
+		if e != nil {
+			e.clearSecrets()
+		}
 	}
 	p.client = nil
-	p.server = nil
+	p.pending = nil
+	p.committed = nil
+	p.pendingEndpoint = nil
+	p.committedEndpoint = nil
 	p.candidate = nil
 	p.endpoint = nil
 	p.demand = true
@@ -372,12 +380,9 @@ func (b *Bind) activate(p *runtimePeer, s *Session, ep conn.Endpoint, now time.D
 	if p.session != nil {
 		p.session.clear()
 	}
-	for old, owner := range b.endpoints {
-		if owner == p {
-			delete(b.endpoints, old)
-		}
-	}
 	p.session = s
+	s.recorder = b.recorder
+	s.captureKeys("outer.keys")
 	b.trace("event=session_active boot_ms=%d", now.Milliseconds())
 	s.clock = b.clock
 	p.endpoint = ep
@@ -391,7 +396,7 @@ func (b *Bind) activate(p *runtimePeer, s *Session, ep conn.Endpoint, now time.D
 	p.burstID = 0
 	p.highestBurst = 0
 	p.lastClockID = 0
-	b.endpoints[endpointString(ep)] = p
+	b.syncEndpoints(p)
 	if b.config.General.Role == "client" {
 		d, err := b.interval(b.config.Heartbeat.IntervalMinSeconds, b.config.Heartbeat.IntervalMaxSeconds)
 		if err != nil {
@@ -428,8 +433,9 @@ func (b *Bind) sendInner(p *runtimePeer, inner []byte, control bool, now time.Du
 		if len(inner) >= 4 {
 			kind = binary.LittleEndian.Uint32(inner)
 		}
-		if kind < 1 || kind > 3 {
-			p.queue.Push(inner, now)
+		if kind != keyexchange.InitiationType && kind != keyexchange.ResponseType && kind != 3 {
+			queued := p.queue.Push(inner, now)
+			b.captureQueue(p, inner, queued)
 			return nil
 		}
 	}
@@ -448,6 +454,11 @@ func (b *Bind) sendInner(p *runtimePeer, inner []byte, control bool, now time.Du
 
 func (b *Bind) receive(wire []byte, ep conn.Endpoint, epoch int64, now time.Duration) ([]byte, *PacketEndpoint) {
 	accepted := false
+	defer func() {
+		if !accepted {
+			b.capture("outer.reject", wire, ep, ErrPacket)
+		}
+	}()
 	if b.debug != nil {
 		b.debug.rx++
 		defer func() {
@@ -503,8 +514,9 @@ func (b *Bind) receive(wire []byte, ep conn.Endpoint, epoch int64, now time.Dura
 			}
 		}
 		if p.client != nil && endpointString(p.candidate) == address {
-			if len(wire) == 92 {
-				finish, err := p.client.ReceiveHello(wire, now, b.rng)
+			e := p.client
+			if e.state == 0 || bytes.Equal(wire, e.hello) {
+				finish, err := e.ReceiveHello(wire, now, b.rng)
 				if errors.Is(err, ErrCapabilities) {
 					b.report(p, err)
 				}
@@ -515,95 +527,65 @@ func (b *Bind) receive(wire []byte, ep conn.Endpoint, epoch int64, now time.Dura
 				if err == nil && finish != nil {
 					accepted = true
 					b.trace("event=server_hello_received")
-					b.emitFlight(finish, ep, &p.client.exchange)
+					b.captureExchange(&e.exchange, e.bucket)
+					b.emitFlight(finish, ep, &e.exchange)
+					return nil, nil
 				}
-			} else if len(wire) == 72 {
-				if s, err := p.client.ReceiveReady(wire, now); err == nil {
-					accepted = true
-					b.trace("event=server_ready_received")
-					_, fresh, clockErr := b.clock()
-					if clockErr != nil || !p.client.live(fresh) {
-						s.clear()
-						b.attemptFailed(p, fresh)
-						return nil, nil
-					}
-					if b.activate(p, s, ep, fresh) == nil {
-						p.client = nil
-						p.candidate = nil
-						b.releaseQueue(p, now)
-					}
-				}
-			}
-			return nil, nil
-		}
-		if p.server != nil && endpointString(p.candidate) == address && len(wire) == 124 {
-			if s, ready, err := p.server.ReceiveFinish(wire, now, b.rng); err == nil {
+			} else if s, err := e.ReceiveReady(wire, now); err == nil {
 				accepted = true
-				if s == nil {
-					b.emitReady(ready, p, p.server)
-				} else {
-					_, fresh, clockErr := b.clock()
-					if clockErr != nil || !p.server.live(fresh) {
-						s.clear()
-						b.dropPending(p)
-						return nil, nil
-					}
-					if b.activate(p, s, ep, fresh) != nil {
-						return nil, nil
-					}
-					b.emitReady(ready, p, p.server)
+				_, fresh, clockErr := b.clock()
+				if clockErr != nil || !e.live(fresh) {
+					s.clear()
+					b.attemptFailed(p, fresh)
+					return nil, nil
+				}
+				if b.activate(p, s, ep, fresh) == nil {
+					p.client, p.candidate = nil, nil
+					b.syncEndpoints(p)
 					b.releaseQueue(p, now)
 				}
+				return nil, nil
+			}
+		}
+		if e := p.committed; e != nil && endpointString(p.committedEndpoint) == address && bytes.Equal(wire, e.finish) {
+			if _, ready, err := e.ReceiveFinish(wire, now, b.rng); err == nil {
+				accepted = true
+				b.emitReady(ready, p, e)
+				return nil, nil
+			}
+		}
+		if e := p.pending; e != nil && endpointString(p.pendingEndpoint) == address && !bytes.Equal(wire, e.admission) && len(wire) >= 124 {
+			if s, ready, err := e.ReceiveFinish(wire, now, b.rng); err == nil {
+				_, fresh, clockErr := b.clock()
+				if clockErr != nil || !e.live(fresh) {
+					s.clear()
+					b.dropPending(p)
+					return nil, nil
+				}
+				if b.activate(p, s, ep, fresh) != nil {
+					s.clear()
+					b.dropPending(p)
+					return nil, nil
+				}
+				if p.committed != nil {
+					p.committed.clearSecrets()
+				}
+				p.committed, p.committedEndpoint = e, ep
+				p.pending, p.pendingEndpoint = nil, nil
+				b.syncEndpoints(p)
+				accepted = true
+				b.emitReady(ready, p, e)
+				b.releaseQueue(p, now)
+				return nil, nil
 			} else if errors.Is(err, ErrCapabilities) {
 				b.report(p, err)
 			} else if errors.Is(err, ErrRandom) {
-				if endpointString(p.candidate) != endpointString(p.endpoint) {
-					delete(b.endpoints, endpointString(p.candidate))
-				}
-				p.server = nil
-				p.candidate = nil
-			}
-			return nil, nil
-		}
-	}
-	if b.config.General.Role != "server" || len(wire) != AdmissionSize {
-		return nil, nil
-	}
-	if !b.global.allow(now, b.config.Admission.GlobalRatePerSecond, b.config.Admission.GlobalRateBurst) {
-		return nil, nil
-	}
-	admitted := b.identifiers[[16]byte(wire[24:40])]
-	if admitted == nil || (p != nil && p != admitted) || !admitted.rate.allow(now, b.config.Admission.PerPeerRatePerSecond, b.config.Admission.PerPeerRateBurst) {
-		return nil, nil
-	}
-	p = admitted
-	b.checkExpiry(p, now)
-	if p.server != nil && !p.server.live(now) && p.server.state == 0 {
-		if endpointString(p.candidate) != endpointString(p.endpoint) {
-			delete(b.endpoints, endpointString(p.candidate))
-		}
-		p.server = nil
-		p.candidate = nil
-	}
-	if p.server != nil && p.server.state == 0 {
-		if endpointString(p.candidate) == address && bytes.Equal(wire, p.server.admission) {
-			if hello, err := p.server.Retry(now); err == nil && hello != nil {
-				b.emitFlight(hello, ep, &p.server.exchange)
+				b.dropPending(p)
+				return nil, nil
 			}
 		}
-		return nil, nil
 	}
-	if b.pendingCount() >= b.config.Admission.MaxPendingSessions {
-		return nil, nil
-	}
-	e, hello, err := AcceptClient(p.secrets, b.config, b.mtu, wire, epoch, now, b.rng)
-	if err == nil {
-		accepted = true
-		p.server = e
-		p.candidate = ep
-		b.endpoints[address] = p
-		b.emitFlight(hello, ep, &p.server.exchange)
-	}
+	accepted = b.receiveAdmission(wire, ep, b.endpoints[address], epoch, now)
 	return nil, nil
 }
 
@@ -722,6 +704,7 @@ type controlAction struct {
 
 func (b *Bind) tick(epoch int64, now time.Duration) []controlAction {
 	var actions []controlAction
+	b.refreshIdentifiers(epoch)
 	for _, p := range b.peers {
 		p.queue.Expire(now)
 		b.checkExpiry(p, now)
@@ -732,21 +715,13 @@ func (b *Bind) tick(epoch int64, now time.Duration) []controlAction {
 				b.emitFlight(wire, p.candidate, &p.client.exchange)
 			}
 		}
-		if p.server != nil {
-			if p.server.state == 0 && !p.server.live(now) {
-				if endpointString(p.candidate) != endpointString(p.endpoint) {
-					delete(b.endpoints, endpointString(p.candidate))
-				}
-				p.server = nil
-				p.candidate = nil
-			} else if p.server.state == 0 {
-				if wire, err := p.server.Retry(now); err == nil && wire != nil {
-					b.emitFlight(wire, p.candidate, &p.server.exchange)
-				}
-			} else if p.server.state == 1 && now-p.server.committed >= seconds(b.config.Establishment.TimeoutSeconds) {
-				p.server = nil
-				p.candidate = nil
-			}
+		if p.pending != nil && !p.pending.live(now) {
+			b.dropPending(p)
+		}
+		if p.committed != nil && (now < p.committed.committed || now-p.committed.committed >= seconds(b.config.Establishment.TimeoutSeconds)) {
+			p.committed.clearSecrets()
+			p.committed, p.committedEndpoint = nil, nil
+			b.syncEndpoints(p)
 		}
 		if p.session == nil {
 			b.start(p, epoch, now)

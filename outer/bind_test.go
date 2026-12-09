@@ -21,6 +21,8 @@ func TestBindEncapsulatesQueuedTrafficOverUDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Use an eligible future bucket to avoid sleeping through startup protection.
+	c.config.Admission.InitialFudgeSeconds = 30
 	cf, _, err := c.Open(0)
 	if err != nil {
 		t.Fatal(err)

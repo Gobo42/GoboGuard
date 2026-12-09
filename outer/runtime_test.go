@@ -111,7 +111,7 @@ func TestSourceResetPreservesFirstPendingFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := b.peers[key("server_public")]
-	exchange, _, err := StartClient(p.secrets, b.config, 1500, 1800000000, 0, 0, bytes.NewReader(make([]byte, 24)))
+	exchange, _, err := StartClient(p.secrets, b.config, 1500, 1800000000, 0, 0, bytes.NewReader(make([]byte, 1024)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestAuthenticatedCapabilityFailureHasOneLocalDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := b.peers[key("server_public")]
-	e, a, err := StartClient(p.secrets, b.config, 1500, 1800000000, 0, 0, bytes.NewReader(make([]byte, 24)))
+	e, a, err := StartClient(p.secrets, b.config, 1500, 1800000000, 0, 0, bytes.NewReader(make([]byte, 1024)))
 	if err != nil {
 		t.Fatal(err)
 	}

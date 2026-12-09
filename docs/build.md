@@ -2,15 +2,21 @@
 
 Goboguard is experimental software. Both ends require Goboguard;
 ordinary WireGuard peers cannot connect. The protocol has not had an independent
-security review or full platform validation. One Debian 13 amd64 deployment
-has passed startup/restart and live DNS/HTTPS egress tests.
+security review or full platform validation. Earlier v0.2 builds passed a Debian
+13 amd64 deployment with startup/restart and live DNS/HTTPS egress tests.
+Version 0.3.0 has local verification; remote deployment and device checks remain
+pending.
 
 After installation, follow the [Configuration guide](configuration.md) to
 create a server/client pair, then [Operate Goboguard](operations.md) to start,
 verify, monitor and upgrade it. For the packet flow, see
 [How Goboguard works](how-it-works.md).
 
-Build on the development host with Go 1.26.4, Python 3.11 or newer, and Make:
+Build on the development host with Go 1.26.11, Python 3.11 or newer, and Make.
+The independent Python protocol checks in `make test` also load the system
+libsodium shared library (Debian package `libsodium23`). This is a test-only
+dependency; release binaries use Go cryptography and do not link libsodium.
+Build and test with the following commands:
 
 ```sh
 make
@@ -34,8 +40,8 @@ python3 scripts/package.py --arch arm64 --key-exchange hybrid
 
 The hybrid development binary is `/build/goboguard/bin/goboguard-hybrid`.
 Both modes use `CGO_ENABLED=0`; no C compiler, pkg-config, OpenSSL headers or
-libcrypto are required. The module minimum is Go 1.24, and the build tooling
-pins Go 1.26.4. Release packaging rejects an incorrect ELF architecture or
+libcrypto are required. The module minimum is Go 1.26, and the build tooling
+pins Go 1.26.11. Release packaging rejects an incorrect ELF architecture or
 dynamic loader/dependencies. Archive names include `classic` or `hybrid`, and
 `build-info.json` records the mode, Go version, flags and `crypto/mlkem` provider
 for hybrid artifacts.
@@ -49,8 +55,9 @@ compiled exchange.
 
 Both modes cross-compile through Go's `GOOS`/`GOARCH`; the release script targets
 Linux amd64 and arm64. Cross-compilation doesn't establish hardware runtime
-support. The Android app still uses its existing classic integration; selecting
-and validating hybrid in the app remains pending. Android's JNI build has its
+support. Android 0.3.0 accepts the same exchange through its build script's
+`--key-exchange classic|hybrid` option; see the Android project README.
+Android's JNI build has its
 own native-toolchain requirements, independent of the ML-KEM provider.
 Go's race detector also needs its usual C-toolchain support for test builds.
 
@@ -71,8 +78,8 @@ and systemd. DNS settings require a resolvconf provider; default routes require
 nftables or iptables. Verify and extract the archive, then enter its root:
 
 ```sh
-sha256sum -c goboguard_0.2.4_linux_amd64_hybrid.tar.gz.sha256
-tar -xzf goboguard_0.2.4_linux_amd64_hybrid.tar.gz
+sha256sum -c goboguard_0.3.0_linux_amd64_hybrid.tar.gz.sha256
+tar -xzf goboguard_0.3.0_linux_amd64_hybrid.tar.gz
 cd goboguard
 sudo install -m 0755 bin/goboguard /usr/local/bin/goboguard
 sudo install -m 0755 bin/goboguard-config /usr/local/bin/goboguard-config

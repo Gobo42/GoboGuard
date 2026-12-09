@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/internal/diagnostics"
 )
 
 type PeerConfig struct {
@@ -35,28 +36,32 @@ type PeerStatus struct {
 }
 
 type Bind struct {
-	mu            sync.Mutex
-	raw           conn.Bind
-	config        Config
-	budget        *Budget
-	peers         map[[32]byte]*runtimePeer
-	identifiers   map[[16]byte]*runtimePeer
-	endpoints     map[string]*runtimePeer
-	local         [32]byte
-	mtu           int
-	open          bool
-	ready         bool
-	stop, done    chan struct{}
-	rng           io.Reader
-	clock         func() (int64, time.Duration, error)
-	global        tokenBucket
-	responses     int64
-	controlSender func([32]byte, []byte) error
-	diagnostic    func(string, ...any)
-	debug         *debugCounters
-	debugTicks    atomic.Uint64
-	leases        *leases
-	leaseNames    []string
+	mu                sync.Mutex
+	raw               conn.Bind
+	config            Config
+	budget            *Budget
+	peers             map[[32]byte]*runtimePeer
+	identifiers       map[[16]byte][]admissionCandidate
+	identifierBuckets map[uint64]bool
+	identifierEpoch   int64
+	startupBucket     uint64
+	endpoints         map[string]*runtimePeer
+	local             [32]byte
+	mtu               int
+	open              bool
+	ready             bool
+	stop, done        chan struct{}
+	rng               io.Reader
+	clock             func() (int64, time.Duration, error)
+	global            tokenBucket
+	responses         int64
+	controlSender     func([32]byte, []byte) error
+	diagnostic        func(string, ...any)
+	recorder          *diagnostics.Recorder
+	debug             *debugCounters
+	debugTicks        atomic.Uint64
+	leases            *leases
+	leaseNames        []string
 }
 
 func NewBind(raw conn.Bind, c Config) (*Bind, error) {
@@ -66,10 +71,11 @@ func NewBind(raw conn.Bind, c Config) (*Bind, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	if _, _, err := protocolTime(); err != nil {
+	epoch, _, err := protocolTime()
+	if err != nil {
 		return nil, err
 	}
-	return &Bind{raw: raw, config: c, budget: NewBudget(c.General.MaxStateBytes), peers: make(map[[32]byte]*runtimePeer), identifiers: make(map[[16]byte]*runtimePeer), endpoints: make(map[string]*runtimePeer), rng: rand.Reader, clock: protocolTime, mtu: 1500}, nil
+	return &Bind{raw: raw, config: c, budget: NewBudget(c.General.MaxStateBytes), peers: make(map[[32]byte]*runtimePeer), identifiers: make(map[[16]byte][]admissionCandidate), identifierBuckets: make(map[uint64]bool), identifierEpoch: -1, startupBucket: uint64(epoch / c.Admission.TimeBucketSeconds), endpoints: make(map[string]*runtimePeer), rng: rand.Reader, clock: protocolTime, mtu: 1500}, nil
 }
 
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -101,8 +107,12 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 				}
 				return n, err
 			}
+			if n < 0 || n > min(len(packets), len(sizes), len(eps)) {
+				return 0, nil
+			}
 			for j := 0; j < n; j++ {
-				if sizes[j] <= 0 {
+				if sizes[j] <= 0 || sizes[j] > len(packets[j]) || eps[j] == nil {
+					sizes[j] = 0
 					continue
 				}
 				b.mu.Lock()
@@ -110,6 +120,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					b.mu.Unlock()
 					return 0, net.ErrClosed
 				}
+				b.capture("udp.rx", packets[j][:sizes[j]], eps[j], nil)
 				epoch, now, clockErr := b.clock()
 				var inner []byte
 				var ep *PacketEndpoint
@@ -117,6 +128,9 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					inner, ep = b.receive(packets[j][:sizes[j]], eps[j], epoch, now)
 				}
 				b.mu.Unlock()
+				if inner != nil {
+					b.capture("inner.rx", inner, ep, nil)
+				}
 				sizes[j] = copy(packets[j], inner)
 				if len(inner) > len(packets[j]) {
 					sizes[j] = 0
@@ -211,11 +225,13 @@ func (b *Bind) SendPeer(bufs [][]byte, ep conn.Endpoint, public [32]byte, contro
 		q.queue.Expire(now)
 	}
 	for _, inner := range bufs {
+		b.capture("inner.tx", inner, ep, nil)
 		if p.session == nil {
 			if control {
 				return ErrExpired
 			}
-			p.queue.Push(inner, now)
+			queued := p.queue.Push(inner, now)
+			b.captureQueue(p, inner, queued)
 			p.demand = true
 			b.start(p, epoch, now)
 			continue
@@ -321,9 +337,12 @@ func (b *Bind) Destroy() {
 		clear(p.policy.PSK[:])
 		clear(p.secrets.admission[:])
 		clear(p.secrets.base[:])
+		clear(p.secrets.idKey[:])
+		clear(p.admissions)
 	}
 	b.peers = nil
 	b.identifiers = nil
+	b.identifierBuckets = nil
 	b.endpoints = nil
 	b.leaseNames = nil
 	b.ready = false

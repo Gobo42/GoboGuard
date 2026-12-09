@@ -140,10 +140,12 @@ application, recent handshakes, receive traffic and the process/listener.
 Default heartbeats continue during idle periods; wait across several intervals
 when checking continuity.
 
-A known statistics defect leaves `wg show` transmitted bytes at zero for the
-outer-send path even when traffic passes. Don't diagnose a failed tunnel from
-that counter alone. Receive counters, application results, iperf and packet
-captures provide additional evidence.
+Earlier builds, including the deployed Linux 0.2.4 binary, can leave
+`wg show` transmitted bytes at zero for the outer-send path even when
+traffic passes. The current source and Android 0.2.1 count successfully accepted
+inner sends, including queued packets; this does not prove UDP delivery.
+Use receive counters, application results, iperf and captures alongside status
+when diagnosing connectivity.
 
 For more Linux daemon/inner-handshake logging, set `LogLevel = debug` under
 `[General]` and restart. `LOG_LEVEL`, if set in the daemon's environment,

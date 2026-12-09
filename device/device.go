@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/internal/diagnostics"
 	"golang.zx2c4.com/wireguard/outer"
 	"golang.zx2c4.com/wireguard/ratelimiter"
 	"golang.zx2c4.com/wireguard/rwcancel"
@@ -90,6 +91,7 @@ type Device struct {
 	ipcMutex   sync.RWMutex
 	closed     chan struct{}
 	log        *Logger
+	recorder   *diagnostics.Recorder
 	outer      *outer.Bind
 	outerPeers sync.Map // control callbacks must not acquire peers while Stop waits
 }
@@ -293,6 +295,7 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger) *Device {
 	device.net.bind = bind
 	device.outer, _ = bind.(*outer.Bind)
 	if device.outer != nil {
+		device.recorder = device.outer.RuntimeRecorder()
 		device.outer.SetControlSender(device.sendOuterControl)
 		device.outer.SetDiagnosticLogger(logger.Errorf)
 	}

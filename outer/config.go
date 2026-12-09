@@ -32,11 +32,14 @@ type Config struct {
 		PerPeerRateBurst     int64 `default:"10" min:"1" max:"100000"`
 		GlobalRateBurst      int64 `default:"200" min:"1" max:"1000000"`
 		MaxPendingSessions   int64 `default:"256" min:"1" max:"4096"`
+		ReplayCacheEntries   int64 `default:"64" min:"8" max:"4096"`
 	}
 	Establishment struct {
 		TimeoutSeconds       int64 `default:"10" min:"1" max:"300"`
 		RetryIntervalSeconds int64 `default:"2" min:"1" max:"30"`
 		MaxAttempts          int64 `default:"5" min:"1" max:"32"`
+		PaddingMinBytes      int64 `default:"0" min:"0" max:"384"`
+		PaddingMaxBytes      int64 `default:"256" min:"20" max:"384"`
 	}
 	Heartbeat struct {
 		IntervalMinSeconds         int64 `default:"15" min:"1" max:"3600"`
@@ -215,6 +218,7 @@ func (c Config) Validate() error {
 		{a.ClockSkewSeconds%a.TimeBucketSeconds == 0 && a.ClockSkewSeconds/a.TimeBucketSeconds <= 10, "admission clock allowance"},
 		{a.MaxPendingSessions <= c.General.MaxPeers && a.PerPeerRatePerSecond <= a.GlobalRatePerSecond && a.PerPeerRateBurst <= a.GlobalRateBurst, "admission limits"},
 		{(c.Establishment.MaxAttempts-1)*c.Establishment.RetryIntervalSeconds < c.Establishment.TimeoutSeconds, "establishment retry deadline"},
+		{c.Establishment.PaddingMinBytes <= c.Establishment.PaddingMaxBytes, "establishment padding range"},
 		{h.IntervalMinSeconds <= h.IntervalMaxSeconds && h.BurstMinPackets <= h.BurstMaxPackets && h.ResponseDelayMinSeconds <= h.ResponseDelayMaxSeconds && h.PaddingMinBytes <= h.PaddingMaxBytes, "heartbeat ranges"},
 		{h.ResponseBurstMinPackets <= h.ResponseBurstMaxPackets, "heartbeat reply burst range"},
 		{h.MaxPendingResponsesPerPeer <= h.MaxPendingResponsesGlobal, "heartbeat response caps"},

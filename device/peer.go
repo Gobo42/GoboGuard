@@ -126,21 +126,23 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
 
 	peer.endpoint.Lock()
 	endpoint := peer.endpoint.val
+	var err error
 	if peer.device.outer != nil {
 		peer.endpoint.Unlock()
-		return peer.device.outer.SendPeer(buffers, endpoint, [32]byte(peer.handshake.remoteStatic), false)
-	}
-	if endpoint == nil {
+		err = peer.device.outer.SendPeer(buffers, endpoint, [32]byte(peer.handshake.remoteStatic), false)
+	} else {
+		if endpoint == nil {
+			peer.endpoint.Unlock()
+			return errors.New("no known endpoint for peer")
+		}
+		if peer.endpoint.clearSrcOnTx {
+			endpoint.ClearSrc()
+			peer.endpoint.clearSrcOnTx = false
+		}
 		peer.endpoint.Unlock()
-		return errors.New("no known endpoint for peer")
-	}
-	if peer.endpoint.clearSrcOnTx {
-		endpoint.ClearSrc()
-		peer.endpoint.clearSrcOnTx = false
-	}
-	peer.endpoint.Unlock()
 
-	err := peer.device.net.bind.Send(buffers, endpoint)
+		err = peer.device.net.bind.Send(buffers, endpoint)
+	}
 	if err == nil {
 		var totalLen uint64
 		for _, b := range buffers {

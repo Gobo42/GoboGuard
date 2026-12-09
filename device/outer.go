@@ -70,7 +70,9 @@ func (device *Device) sendOuterControl(public [32]byte, record []byte) error {
 	binary.LittleEndian.PutUint64(header[8:], n)
 	var nonce [12]byte
 	binary.LittleEndian.PutUint64(nonce[4:], n)
+	device.capture("inner.control.tx", record, peer)
 	packet := kp.send.Seal(header, nonce[:], record, nil)
+	device.capture("inner.tx.control", packet, peer)
 	if err := device.outer.SendControl(public, c.SessionID, packet); err != nil {
 		return err
 	}

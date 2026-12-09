@@ -72,6 +72,8 @@ func testGoboguardPairedTunnelAndRekey(t *testing.T, cap int64) {
 	var wrapped [2]*outer.Bind
 	for i := range pair {
 		cfg := outer.DefaultConfig()
+		// Exercise eligible future admission without waiting a startup bucket.
+		cfg.Admission.InitialFudgeSeconds = 30
 		cfg.Fragmentation.MaxDatagramBytes = cap
 		cfg.General.Role = "client"
 		if i == 1 {

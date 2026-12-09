@@ -1,6 +1,6 @@
 # Configure Goboguard
 
-This guide is for Linux administrators configuring Goboguard 0.2.4. It covers
+This guide is for Linux administrators configuring Goboguard 0.3.0. It covers
 interface credentials, routing and every outer-session tuning setting. For
 installation, see [Build and install](build.md); for service commands, see
 [Operate Goboguard](operations.md).
@@ -40,8 +40,9 @@ of systems aren't supported. A server can have multiple distinct client peers.
 Both endpoints must use the same compiled exchange: `classic` or
 `x25519-mlkem768`. Inspect each binary with `goboguard --version`. No setting
 in either configuration file changes the exchange, and there is no automatic
-fallback. Existing Android builds use classic and can't connect to a hybrid
-server. See [Compiled key exchange](key-exchange.md).
+fallback. Android 0.2.0 provides both compiled variants; earlier APKs use
+classic and can't connect to a hybrid server. See
+[Compiled key exchange](key-exchange.md).
 
 ## Clock synchronization
 
@@ -78,9 +79,8 @@ neighboring buckets on either side. Validate and restart after editing.
 Authenticated heartbeat replies subsequently maintain an in-memory per-peer
 offset. They don't set the host clock, replace NTP, or correct an offset that
 prevents the initial admission. `InitialFudgeSeconds` supplies an initial
-client offset when needed. Admission's time bound limits the replay lifetime
-of initial authentication; established packets have separate counter-based
-replay protection.
+client offset when needed. Admission's time bound and accepted-nonce cache protect initial authentication;
+established packets have separate counter-based replay protection.
 
 ## Prepare credentials
 
@@ -245,7 +245,7 @@ establishment. Other settings control local policy, subject to validation.
 
 ## Tuning reference
 
-The tables list all 58 settings. Numeric bounds are inclusive; additional
+The tables list all 61 settings. Numeric bounds are inclusive; additional
 relationships follow the tables. Time settings use seconds, sizes use bytes,
 and counts use packets/items as stated.
 
@@ -270,11 +270,12 @@ These settings control initial authentication and admission pressure:
 | `TimeBucketSeconds` | `30` | `1`–`300` | Unix-time bucket width; must match. |
 | `ClockSkewSeconds` | `30` | `0`–`300` | Local acceptance allowance in whole buckets. |
 | `InitialFudgeSeconds` | `0` | `-86400`–`86400` | Initial offset added to the client's epoch. |
-| `PerPeerRatePerSecond` | `5` | `1`–`10000` | Admission datagrams/second per peer. |
-| `GlobalRatePerSecond` | `100` | `1`–`100000` | Global admission datagrams/second. |
+| `PerPeerRatePerSecond` | `5` | `1`–`10000` | Verified, fresh admissions/second per peer. |
+| `GlobalRatePerSecond` | `100` | `1`–`100000` | Global verified, fresh admissions/second. |
 | `PerPeerRateBurst` | `10` | `1`–`100000` | Per-peer token-bucket capacity in datagrams. |
 | `GlobalRateBurst` | `200` | `1`–`1000000` | Global token-bucket capacity in datagrams. |
 | `MaxPendingSessions` | `256` | `1`–`4096` | Simultaneous pending outer establishments. |
+| `ReplayCacheEntries` | `64` | `8`–`4096` | Accepted nonces retained per server peer until their bucket expires; full caches reject new admissions. |
 
 `ClockSkewSeconds` must be a multiple of `TimeBucketSeconds`, allowing at most
 10 neighboring buckets on either side. Defaults accept the server's current
@@ -282,6 +283,16 @@ These settings control initial authentication and admission pressure:
 not a strict absolute timestamp-difference test; quantization can admit a
 wall-clock difference approaching 60 seconds. It is separate from the
 packet-counter replay window.
+
+Only HMAC-verified, non-replayed admissions consume the limits. Replay entries
+are recorded when an exchange is created, allowing a rate-rejected packet to
+succeed on retry. The server rejects buckets at or before its startup bucket;
+with aligned clocks, allow up to one bucket plus client retry delays after a
+restart. This in-memory cache does not provide durable replay protection.
+
+The rotating identifier table reserves 64 bytes per peer per eligible bucket;
+the nonce cache reserves 48 bytes per configured entry. Startup refuses peer
+configuration that cannot fit the charged state budget.
 
 ### Establishment
 
@@ -292,6 +303,16 @@ These settings bound one outer establishment exchange:
 | `TimeoutSeconds` | `10` | `1`–`300` | Overall exchange deadline. |
 | `RetryIntervalSeconds` | `2` | `1`–`30` | Delay between retransmissions of a flight. |
 | `MaxAttempts` | `5` | `1`–`32` | Maximum sends of a cached flight. |
+| `PaddingMinBytes` | `0` | `0`–`384` | Minimum outgoing handshake padding; admissions use at least 20 bytes. |
+| `PaddingMaxBytes` | `256` | `20`–`384` | Maximum outgoing handshake padding; must be at least the minimum. |
+
+Server HELLO/READY padding is bounded by the client packet being answered.
+Handshake padding lengths are randomized; encrypted flights can select a zero
+length. Admission padding contains random bytes. HELLO, FINISH and READY padding
+is zero-filled inside authenticated ciphertext.
+Receive ranges are fixed by outer v2, independent of local send settings; see
+[Outer establishment](how-it-works.md#outer-establishment). There is no timer
+HELLO retransmission and no v1 fallback. Upgrade all endpoints together.
 
 ### Heartbeat
 

@@ -269,6 +269,7 @@ func (device *Device) RoutineDecryption(id int) {
 				nil,
 			)
 			if err != nil {
+				device.capture("inner.drop.aead", nil, nil)
 				elem.packet = nil
 			}
 		}
@@ -475,10 +476,13 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			}
 
 			if !elem.keypair.replayFilter.ValidateCounter(elem.counter, RejectAfterMessages) {
+				device.capture("inner.drop.replay", nil, peer)
 				continue
 			}
+			device.capture("inner.plaintext.rx", elem.packet, peer)
 			isControl := len(elem.packet) > 0 && elem.packet[0] == 0
 			if !device.permitOuter(peer, elem.endpoint, isControl) {
+				device.capture("inner.drop.outer_policy", elem.packet, peer)
 				continue
 			}
 
@@ -516,6 +520,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				elem.packet = elem.packet[:length]
 				src := elem.packet[IPv4offsetSrc : IPv4offsetSrc+net.IPv4len]
 				if device.allowedips.Lookup(src) != peer {
+					device.capture("inner.drop.source", elem.packet, peer)
 					device.log.Verbosef("IPv4 packet with disallowed source address from %v", peer)
 					continue
 				}
@@ -533,6 +538,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				elem.packet = elem.packet[:length]
 				src := elem.packet[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len]
 				if device.allowedips.Lookup(src) != peer {
+					device.capture("inner.drop.source", elem.packet, peer)
 					device.log.Verbosef("IPv6 packet with disallowed source address from %v", peer)
 					continue
 				}
@@ -556,7 +562,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			peer.timersDataReceived()
 		}
 		if len(bufs) > 0 {
-			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
+			n, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
+			device.captureTUNWrite(bufs, MessageTransportOffsetContent, n, err)
 			if err != nil && !device.isClosed() {
 				device.log.Errorf("Failed to write packets to TUN device: %v", err)
 			}

@@ -253,6 +253,7 @@ func (b *Bind) HandleControl(public [32]byte, endpoint *PacketEndpoint, record [
 		b.recoverPeer(p, now, "HandleControl")
 	}
 	if err == nil {
+		p.session.captureKeys("outer.keys.update")
 		p.lastLive = now
 		if p.session.rx.number != oldGeneration {
 			p.session.rx.fragments = newReassembler(b.config, p.session.limits, b.budget)

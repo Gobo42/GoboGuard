@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func vectors(t *testing.T) map[string]json.RawMessage {
+func vectors(t testing.TB) map[string]json.RawMessage {
 	t.Helper()
 	b, err := os.ReadFile("testdata/establishment.json")
 	if err != nil {
@@ -21,7 +21,7 @@ func vectors(t *testing.T) map[string]json.RawMessage {
 	return v
 }
 
-func vector(t *testing.T, v map[string]json.RawMessage, k string) []byte {
+func vector(t testing.TB, v map[string]json.RawMessage, k string) []byte {
 	t.Helper()
 	var s string
 	if err := json.Unmarshal(v[k], &s); err != nil {
@@ -52,8 +52,11 @@ func TestEstablishmentVectors(t *testing.T) {
 	}
 	eq("context", s.context)
 	eq("admission_key", s.admission[:])
+	eq("admission_id_key", s.idKey[:])
+	rid := s.rotatingIdentifier(60000000)
+	eq("rotating_identifier", rid[:])
 	eq("session_base_key", s.base[:])
-	a := s.Admission([24]byte(b("client_nonce")), 60000000)
+	a := s.Admission([24]byte(b("client_nonce")), 60000000, b("admission_padding"))
 	eq("admission", a)
 	for _, epoch := range []int64{1799999970, 1800000000, 1800000030} {
 		bucket, err := s.CheckAdmission(a, epoch, 30, 30)
@@ -101,7 +104,11 @@ func TestEstablishmentVectors(t *testing.T) {
 	eq("transcript_hash", keys.hash[:])
 	eq("client_to_server_key", keys.client[:])
 	eq("server_to_client_key", keys.server[:])
-	ready, err := Seal(keys.server, [24]byte(b("server_ready")[:24]), Frame{Kind: ServerReady, Counter: 1, Payload: c.hash[:16]}, keys.AAD(1))
+	readyFrame, err := decodeFrame(b("server_ready_plaintext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := Seal(keys.server, [24]byte(b("server_ready")[:24]), readyFrame, keys.AAD(1))
 	if err != nil {
 		t.Fatal(err)
 	}

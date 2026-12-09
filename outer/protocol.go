@@ -18,6 +18,8 @@ import (
 const NonceSize = 24
 const Overhead = 56
 const AdmissionSize = 72
+const AdmissionMinSize = AdmissionSize + 20
+const AdmissionMaxSize = AdmissionSize + 384
 
 var ErrPacket = errors.New("invalid outer packet")
 
@@ -47,9 +49,9 @@ type Profile [7]uint32
 
 // Secrets contains purpose-separated derived secrets. Never log this value.
 type Secrets struct {
-	context         []byte
-	admission, base [32]byte
-	id              [16]byte
+	context                []byte
+	admission, base, idKey [32]byte
+	id                     [16]byte
 }
 
 type Confirmation struct{ hash, server, client [32]byte }
@@ -100,10 +102,10 @@ func NewSecrets(client, server, psk [32]byte, profile Profile) (Secrets, error) 
 	for i, n := range profile {
 		binary.BigEndian.PutUint32(p[i*4:], n)
 	}
-	c := join([]byte("goboguard/outer/v1\x00"), client[:], server[:], p)
+	c := join([]byte("goboguard/outer/v2\x00"), client[:], server[:], p)
 	salt := digest(c)
 	root := hkdf.Extract(sha256.New, psk[:], salt[:])
-	return Secrets{context: c, admission: expand(root, "admission", c), base: expand(root, "session-base", c), id: PeerIdentifier(client)}, nil
+	return Secrets{context: c, admission: expand(root, "admission", c), base: expand(root, "session-base", c), idKey: expand(root, "admission-id", c), id: PeerIdentifier(client)}, nil
 }
 
 func bucketBytes(bucket uint64) []byte {
@@ -112,16 +114,34 @@ func bucketBytes(bucket uint64) []byte {
 	return b[:]
 }
 
-func (s *Secrets) Admission(nonce [24]byte, bucket uint64) []byte {
-	h := hmac.New(sha256.New, s.admission[:])
-	h.Write(nonce[:])
+func (s *Secrets) rotatingIdentifier(bucket uint64) [16]byte {
+	h := hmac.New(sha256.New, s.idKey[:])
+	h.Write([]byte("goboguard/rid/v2\x00"))
 	h.Write(bucketBytes(bucket))
-	return join(nonce[:], s.id[:], h.Sum(nil))
+	return [16]byte(h.Sum(nil)[:16])
+}
+
+func (s *Secrets) admissionTag(nonce, rid, padding []byte, bucket uint64) []byte {
+	h := hmac.New(sha256.New, s.admission[:])
+	h.Write(nonce)
+	h.Write(rid)
+	h.Write(bucketBytes(bucket))
+	h.Write(padding)
+	return h.Sum(nil)
+}
+
+func (s *Secrets) Admission(nonce [24]byte, bucket uint64, padding []byte) []byte {
+	id := s.rotatingIdentifier(bucket)
+	return join(nonce[:], id[:], s.admissionTag(nonce[:], id[:], padding, bucket), padding)
+}
+
+func (s *Secrets) verifyAdmission(wire []byte, bucket uint64) bool {
+	return len(wire) >= AdmissionMinSize && len(wire) <= AdmissionMaxSize && hmac.Equal(wire[40:72], s.admissionTag(wire[:24], wire[24:40], wire[72:], bucket))
 }
 
 // CheckAdmission returns the matched bucket, which remains fixed for this exchange.
 func (s *Secrets) CheckAdmission(wire []byte, epoch int64, width, skew uint32) (uint64, error) {
-	if len(wire) != AdmissionSize || epoch < 0 || width == 0 || skew%width != 0 || skew/width > 10 || !hmac.Equal(wire[24:40], s.id[:]) {
+	if len(wire) < AdmissionMinSize || len(wire) > AdmissionMaxSize || epoch < 0 || width == 0 || skew%width != 0 || skew/width > 10 {
 		return 0, ErrPacket
 	}
 	current := epoch / int64(width)
@@ -130,8 +150,8 @@ func (s *Secrets) CheckAdmission(wire []byte, epoch int64, width, skew uint32) (
 		if candidate < 0 {
 			continue
 		}
-		expected := s.Admission([24]byte(wire[:24]), uint64(candidate))
-		if hmac.Equal(expected[40:], wire[40:]) {
+		id := s.rotatingIdentifier(uint64(candidate))
+		if hmac.Equal(id[:], wire[24:40]) && s.verifyAdmission(wire, uint64(candidate)) {
 			return uint64(candidate), nil
 		}
 	}
@@ -171,11 +191,11 @@ func validFrame(f Frame) bool {
 	}
 	switch f.Kind {
 	case ServerHello:
-		return f.Generation == 0 && f.Counter == 0 && f.Padding == 0 && len(f.Payload) == 36
+		return f.Generation == 0 && f.Counter == 0 && f.Padding <= 364 && len(f.Payload) == 36
 	case ClientFinish:
-		return f.Generation == 0 && f.Counter == 0 && f.Padding == 0 && len(f.Payload) == 68
+		return f.Generation == 0 && f.Counter == 0 && f.Padding <= 384 && len(f.Payload) == 68
 	case ServerReady:
-		return f.Generation == 0 && f.Counter == 1 && f.Padding == 0 && len(f.Payload) == 16
+		return f.Generation == 0 && f.Counter == 1 && f.Padding <= 436 && len(f.Payload) == 16
 	case Data:
 		return f.Counter != 0 && len(f.Payload) > 0 && f.Padding == 0
 	case HeartbeatBurst:
@@ -213,14 +233,14 @@ func decodeFrame(p []byte) (Frame, error) {
 	if len(p) != 16+n+int(padding) {
 		return Frame{}, ErrPacket
 	}
+	f := Frame{Kind: Kind(p[1]), Generation: binary.BigEndian.Uint32(p[4:8]), Counter: binary.BigEndian.Uint32(p[8:12]), Payload: p[16 : 16+n], Padding: padding}
+	if !validFrame(f) {
+		return Frame{}, ErrPacket
+	}
 	for _, b := range p[16+n:] {
 		if b != 0 {
 			return Frame{}, ErrPacket
 		}
-	}
-	f := Frame{Kind: Kind(p[1]), Generation: binary.BigEndian.Uint32(p[4:8]), Counter: binary.BigEndian.Uint32(p[8:12]), Payload: p[16 : 16+n], Padding: padding}
-	if !validFrame(f) {
-		return Frame{}, ErrPacket
 	}
 	return f, nil
 }

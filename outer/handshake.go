@@ -4,11 +4,13 @@ package outer
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"golang.zx2c4.com/wireguard/internal/keyexchange"
 	"io"
 	"math"
+	"math/big"
 	"time"
 )
 
@@ -16,6 +18,17 @@ var ErrExpired = errors.New("outer state expired")
 var ErrCapabilities = errors.New("incompatible outer capabilities")
 
 func seconds(n int64) time.Duration { return time.Duration(n) * time.Second }
+
+func randomInt(rng io.Reader, lo, hi int64) (int64, error) {
+	if hi < lo {
+		return 0, ErrPacket
+	}
+	n, err := rand.Int(rng, big.NewInt(hi-lo+1))
+	if err != nil {
+		return 0, errors.Join(ErrRandom, err)
+	}
+	return n.Int64() + lo, nil
+}
 
 // EffectiveEpoch checks signed arithmetic; protocol epochs are nonnegative.
 func EffectiveEpoch(epoch, fudge int64) (int64, error) {
@@ -156,7 +169,15 @@ func StartClient(s Secrets, c Config, mtu int, epoch, fudge int64, now time.Dura
 		return nil, nil, err
 	}
 	bucket := uint64(epoch / c.Admission.TimeBucketSeconds)
-	a := s.Admission(n, bucket)
+	padding, err := randomInt(rng, max(20, c.Establishment.PaddingMinBytes), c.Establishment.PaddingMaxBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	pad := make([]byte, padding)
+	if err := readRandom(rng, pad); err != nil {
+		return nil, nil, err
+	}
+	a := s.Admission(n, bucket, pad)
 	e := &ClientExchange{exchange: exchange{secrets: s, config: c, mtu: mtu, started: now, admission: bytes.Clone(a)}, bucket: bucket}
 	return e, e.cache(a, now), nil
 }
@@ -175,13 +196,23 @@ func AcceptClient(s Secrets, c Config, mtu int, a []byte, epoch int64, now time.
 	if err != nil {
 		return nil, nil, err
 	}
+	return acceptClient(s, c, mtu, a, bucket, now, rng)
+}
+
+// The runtime calls this only after the RID-selected admission HMAC verifies.
+func acceptClient(s Secrets, c Config, mtu int, a []byte, bucket uint64, now time.Duration, rng io.Reader) (*ServerExchange, []byte, error) {
 	var n [24]byte
 	if err := readRandom(rng, n[:]); err != nil {
 		return nil, nil, err
 	}
 	conf := s.Confirm(a, n, bucket)
 	payload := join(conf.hash[:16], c.Capabilities().marshal())
-	hello, err := Seal(conf.server, n, Frame{Kind: ServerHello, Payload: payload}, s.ConfirmationAAD(conf, ServerHello))
+	padding, err := randomInt(rng, 0, int64(len(a)-92))
+	if err != nil {
+		return nil, nil, err
+	}
+	frame := Frame{Kind: ServerHello, Payload: payload, Padding: uint16(padding)}
+	hello, err := Seal(conf.server, n, frame, s.ConfirmationAAD(conf, ServerHello))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -199,7 +230,7 @@ func (e *ClientExchange) ReceiveHello(wire []byte, now time.Duration, rng io.Rea
 		}
 		return e.Retry(now)
 	}
-	if len(wire) != 92 {
+	if len(wire) < 92 || len(wire) > AdmissionMaxSize || len(wire) > len(e.admission) {
 		return nil, ErrPacket
 	}
 	c := e.secrets.Confirm(e.admission, [24]byte(wire[:24]), e.bucket)
@@ -221,7 +252,12 @@ func (e *ClientExchange) ReceiveHello(wire []byte, now time.Duration, rng io.Rea
 	if err := readRandom(rng, n[:]); err != nil {
 		return nil, err
 	}
-	finish, err := Seal(c.client, n, Frame{Kind: ClientFinish, Payload: p}, e.secrets.ConfirmationAAD(c, ClientFinish))
+	padding, err := randomInt(rng, e.config.Establishment.PaddingMinBytes, e.config.Establishment.PaddingMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	frame := Frame{Kind: ClientFinish, Payload: p, Padding: uint16(padding)}
+	finish, err := Seal(c.client, n, frame, e.secrets.ConfirmationAAD(c, ClientFinish))
 	if err != nil {
 		return nil, err
 	}
@@ -245,6 +281,9 @@ func (e *ServerExchange) ReceiveFinish(wire []byte, now time.Duration, rng io.Re
 	if !e.live(now) {
 		return nil, nil, ErrExpired
 	}
+	if len(wire) < 124 || len(wire) > 508 {
+		return nil, nil, ErrPacket
+	}
 	f, err := Open(e.confirmation.client, wire, e.secrets.ConfirmationAAD(e.confirmation, ClientFinish))
 	if err != nil || f.Kind != ClientFinish || !bytes.Equal(f.Payload[:16], e.confirmation.hash[:16]) {
 		return nil, nil, ErrPacket
@@ -266,8 +305,14 @@ func (e *ServerExchange) ReceiveFinish(wire []byte, now time.Duration, rng io.Re
 	if err != nil {
 		return nil, nil, err
 	}
-	ready, err := s.seal(ServerReady, e.confirmation.hash[:16], 0, now, rng)
+	padding, err := randomInt(rng, 0, int64(len(wire)-72))
 	if err != nil {
+		s.clear()
+		return nil, nil, err
+	}
+	ready, err := s.seal(ServerReady, e.confirmation.hash[:16], uint16(padding), now, rng)
+	if err != nil {
+		s.clear()
 		return nil, nil, err
 	}
 	e.state = 1
@@ -284,6 +329,9 @@ func (e *ServerExchange) ReceiveFinish(wire []byte, now time.Duration, rng io.Re
 func (e *ClientExchange) ReceiveReady(wire []byte, now time.Duration) (*Session, error) {
 	if !e.live(now) || e.state != 1 {
 		return nil, ErrExpired
+	}
+	if len(wire) < 72 || len(wire) > 508 || len(wire) > len(e.finish) {
+		return nil, ErrPacket
 	}
 	f, err := Open(e.keys.server, wire, e.keys.AAD(1))
 	if err != nil || f.Kind != ServerReady || !bytes.Equal(f.Payload, e.confirmation.hash[:16]) {
@@ -302,6 +350,7 @@ func (e *ClientExchange) ReceiveReady(wire []byte, now time.Duration) (*Session,
 func (e *exchange) clearSecrets() {
 	clear(e.secrets.admission[:])
 	clear(e.secrets.base[:])
+	clear(e.secrets.idKey[:])
 	clear(e.confirmation.server[:])
 	clear(e.confirmation.client[:])
 	clear(e.keys.client[:])

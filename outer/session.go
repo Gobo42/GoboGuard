@@ -4,6 +4,7 @@ package outer
 
 import (
 	"encoding/binary"
+	"golang.zx2c4.com/wireguard/internal/diagnostics"
 	"io"
 	"time"
 )
@@ -18,6 +19,7 @@ type generation struct {
 
 // Session is single-owner state. The runtime serializes all accesses.
 type Session struct {
+	recorder         *diagnostics.Recorder
 	keys             TrafficKeys
 	id               [16]byte
 	config           Config
@@ -112,7 +114,12 @@ func (s *Session) seal(kind Kind, payload []byte, padding uint16, now time.Durat
 			binary.BigEndian.PutUint64(payload[8:], uint64(epoch))
 		}
 	}
-	return Seal(s.tx.key, nonce, Frame{Kind: kind, Generation: s.tx.number, Counter: s.tx.counter, Payload: payload, Padding: padding}, s.keys.AAD(s.direction))
+	frame := Frame{Kind: kind, Generation: s.tx.number, Counter: s.tx.counter, Payload: payload, Padding: padding}
+	wire, err := Seal(s.tx.key, nonce, frame, s.keys.AAD(s.direction))
+	if err == nil {
+		s.captureFrame("outer.frame.tx", frame)
+	}
+	return wire, err
 }
 
 func (s *Session) open(wire []byte, now time.Duration) (Frame, error) {
@@ -128,6 +135,9 @@ func (s *Session) open(wire []byte, now time.Duration) (Frame, error) {
 		if err != nil {
 			continue
 		}
+		if f.Kind == Data && len(f.Payload) > s.limits.Reassembled {
+			return Frame{}, ErrPacket
+		}
 		if f.Generation != g.number || f.Counter == 0 || int64(f.Counter) > s.config.Rekey.MaxPacketsPerKey {
 			return Frame{}, ErrPacket
 		}
@@ -140,6 +150,7 @@ func (s *Session) open(wire []byte, now time.Duration) (Frame, error) {
 		if s.previous != nil {
 			s.overlapPackets++
 		}
+		s.captureFrame("outer.frame.rx", f)
 		return f, nil
 	}
 	return Frame{}, ErrPacket

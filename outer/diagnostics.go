@@ -4,6 +4,7 @@ package outer
 
 import (
 	"fmt"
+	"golang.zx2c4.com/wireguard/internal/diagnostics"
 	"strings"
 	"sync/atomic"
 )
@@ -49,7 +50,7 @@ func (b *Bind) DebugSnapshot() (uint64, string) {
 		if i == 4 {
 			break
 		}
-		fmt.Fprintf(&out, " peer%d={active=%t pending=%t queued=%d fudge_s=%d last_live_age_ms=%d heartbeat_due_ms=%d outstanding=%d", i, p.session != nil, p.client != nil || p.server != nil, len(p.queue.packets), p.fudge, (now - p.lastLive).Milliseconds(), (p.nextHeartbeat - now).Milliseconds(), len(p.outstanding))
+		fmt.Fprintf(&out, " peer%d={active=%t pending=%t queued=%d fudge_s=%d last_live_age_ms=%d heartbeat_due_ms=%d outstanding=%d", i, p.session != nil, p.client != nil || p.pending != nil, len(p.queue.packets), p.fudge, (now - p.lastLive).Milliseconds(), (p.nextHeartbeat - now).Milliseconds(), len(p.outstanding))
 		if s := p.session; s != nil {
 			fmt.Fprintf(&out, " tx_generation=%d rx_generation=%d tx_counter=%d tx_age_ms=%d rx_age_ms=%d updating=%t staged=%t", s.tx.number, s.rx.number, s.tx.counter, (now - s.tx.born).Milliseconds(), (now - s.rx.born).Milliseconds(), s.update != nil, s.staged != nil)
 		}
@@ -58,3 +59,7 @@ func (b *Bind) DebugSnapshot() (uint64, string) {
 	}
 	return ticks, out.String()
 }
+
+// SetRuntimeRecorder must precede NewDevice/Open. Normal builds have no recorder.
+func (b *Bind) SetRuntimeRecorder(r *diagnostics.Recorder) { b.recorder = r }
+func (b *Bind) RuntimeRecorder() *diagnostics.Recorder     { return b.recorder }
