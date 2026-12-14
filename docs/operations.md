@@ -1,7 +1,7 @@
 # Operate Goboguard
 
 This guide is for Linux administrators starting, monitoring, upgrading and
-troubleshooting Goboguard 0.2.4. It assumes the binary, helper and systemd unit
+troubleshooting Goboguard 0.3.1. It assumes the binary, helper and systemd unit
 are installed as described in [Build and install](build.md). Prepare both
 endpoints with the [Configuration guide](configuration.md).
 
@@ -278,6 +278,33 @@ Use these symptoms to choose the next check:
 | Unit says active but no daemon/listener exists | The oneshot unit doesn't supervise crashes. Inspect journal, interface and runtime marker before recovery. |
 | Ownership-marker error | Inspect the recorded PID and executable; don't remove a marker for a live or unrelated process. |
 | Transmitted bytes stay zero | Account for the known outer-send statistics defect; verify with application traffic/captures. |
+
+### Replies leave from the wrong local address
+
+On a Linux server with multiple local addresses, replies must preserve the
+received destination address and interface as their source metadata. This also
+applies to an anchor address behind a provider's Reserved IP translation.
+
+The original v0.3.0 Linux receive-offload path loses this metadata when moving
+packets between batch buffers, even for ordinary datagrams that were not
+coalesced. The corrected source copies ancillary data with every output
+datagram. Install v0.3.1 and restart the affected server instance to apply this
+correction. Version 0.3.0 clients using the same compiled exchange remain
+compatible; protocol settings need no change. See the
+[UDP reply-source bug report](bug-udp-reply-source.md) for reproduction and evidence.
+
+Capture the external interface with numeric addresses to verify the reply source:
+
+```sh
+sudo tcpdump -ni eth0 -nn 'udp and port 51821'
+```
+
+For a DigitalOcean anchor address, the local reply source should be the anchor;
+the client should see the Reserved IP after provider translation. Scope VPN
+internet-access NAT to the required client source subnets. Existing connection
+tracking entries can retain translations after NAT rules change.
+
+### Runtime ownership and cleanup
 
 Ownership markers and pair/PSK leases live in `/run/goboguard`; the interface's
 marker is `/run/goboguard/wg0.pid`. New runtime directories use `0750`, markers

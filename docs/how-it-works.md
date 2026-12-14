@@ -1,6 +1,6 @@
 # How Goboguard works
 
-This guide explains the implemented v0.3.0 outer-v2 packet flow for operators and
+This guide explains the implemented v0.3.1 outer-v2 packet flow for operators and
 developers. It describes the outer session, inner key exchange, heartbeats,
 replay protection, key rotation and recovery. For settings and commands, see
 the [Configuration guide](configuration.md) and [Operations guide](operations.md).

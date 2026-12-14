@@ -32,13 +32,17 @@ learn an offset; see [Clock synchronization](docs/configuration.md#clock-synchro
 
 ## Implemented behavior
 
-Version 0.3.0 uses outer v2: padded nonce-first admission, PSK-keyed rotating
+Version 0.3.1 uses outer v2: padded nonce-first admission, PSK-keyed rotating
 identifiers, admission nonce replay protection, and time-bound
 HMAC/HKDF key establishment, XChaCha20-Poly1305 packets, replay windows,
 heartbeat bursts with clock correction, authenticated inner key rotation,
 fragmentation and bounded recovery queues. The listener is the server; the
-client initiates. Both endpoints need Goboguard. Upgrade every server and client to v0.3.0
-together: outer v1 is unsupported. After a server restart, aligned clients may
+client initiates. Both endpoints need Goboguard. When upgrading from outer v1,
+upgrade every server and client to v0.3.x together: outer v1 is unsupported.
+Version 0.3.1 fixes reply source-address selection on Linux servers with multiple
+addresses and remains compatible with 0.3.0 peers using the same compiled exchange.
+See the [0.3.1 release notes](docs/release-notes-v0.3.1.md).
+After a server restart, aligned clients may
 wait one time bucket (30 seconds by default) plus retry delays before admission.
 
 The tunnel supports a full 1500-byte inner MTU through internal fragmentation.
@@ -50,8 +54,8 @@ and size patterns are also part of the obfuscation design.
 Build and deployment instructions are in [docs/build.md](docs/build.md).
 Each binary supports one exchange; both endpoints must use the same exchange.
 There is no runtime mode setting or automatic downgrade. Android 0.3.0 shares
-outer v2 and the same compile-time selection. Execution of v0.3.0 on the phone
-remains pending.
+outer v2 and the same compile-time selection. Basic v0.3.0 phone traffic is
+verified; this Linux patch release does not rebuild the Android app.
 Normal interface settings stay in `/etc/wireguard/wg0.conf`; operational tuning
 uses the commented `/etc/wireguard/goboguard.conf`. The Linux lifecycle unit is
 `goboguard@wg0.service` and always uses the Goboguard userspace executable.
@@ -72,13 +76,17 @@ Choose a guide for your task:
 | [Operations guide](docs/operations.md) | Service lifecycle, monitoring, upgrades, rollback, troubleshooting, outer capture and the hybrid throughput graph. |
 | [How Goboguard works](docs/how-it-works.md) | Packet flow, outer establishment, inner encryption, heartbeats, time correction, replay, rotation and recovery. |
 | [Compiled key exchange](docs/key-exchange.md) | Classic versus X25519 + ML-KEM-768, build requirements and security scope. |
+| [0.3.1 release notes](docs/release-notes-v0.3.1.md) | Linux UDP reply-source fix, compatibility and upgrade guidance. |
+| [UDP reply-source bug](docs/bug-udp-reply-source.md) | Symptoms, reproduction, root cause and verification of the fix. |
 
 ## Validation status
 
 This project has unit, vector, loopback and paired userspace tunnel tests. It has
 passed a Debian 13 amd64 server deployment with live DNS and HTTPS internet
-egress on earlier v0.2 builds. Version 0.3.0 has local protocol and paired-tunnel
-verification; coordinated remote deployment and Android device checks remain pending. Independent security review, the full platform/hardware matrix and
+egress on earlier v0.2 builds. The 0.3.1 reply-source correction has local
+regression and paired-tunnel verification. The owner also verified corrected
+anchor-address replies and successful tunnel pings on a DigitalOcean AU server.
+Basic v0.3.0 Linux/Android traffic is verified. Independent security review, the full platform/hardware matrix and
 long-running performance/soak gates remain pending. The custom
 outer PSK exchange has no forward secrecy after PSK compromise. Do not treat
 this development version as production-validated software.

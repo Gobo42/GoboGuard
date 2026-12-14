@@ -13,10 +13,102 @@ import (
 	"net/netip"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
+	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
+
+func TestSplitCoalescedMessagesPreservesSource(t *testing.T) {
+	for _, address := range []string{"10.49.0.5", "2001:db8::5"} {
+		for _, segmentSize := range []int{0, 1} {
+			name := address + "/ordinary"
+			if segmentSize != 0 {
+				name = address + "/split"
+			}
+			t.Run(name, func(t *testing.T) {
+				ep := &StdNetEndpoint{}
+				setSrc(ep, netip.MustParseAddr(address), 2)
+				msgs := make([]ipv6.Message, 4)
+				for i := range msgs {
+					msgs[i].Buffers = [][]byte{make([]byte, 4)}
+					msgs[i].OOB = make([]byte, stickyControlSize+gsoControlSize)
+				}
+				msgs[2].N = 3
+				msgs[2].NN = copy(msgs[2].OOB, ep.src)
+				n, err := splitCoalescedMessages(msgs, 2, func([]byte) (int, error) {
+					return segmentSize, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := 1
+				if segmentSize != 0 {
+					want = 3
+				}
+				if n != want {
+					t.Fatalf("got %d packets, want %d", n, want)
+				}
+				for i := 0; i < n; i++ {
+					var received StdNetEndpoint
+					getSrcFromControl(msgs[i].OOB[:msgs[i].NN], &received)
+					if received.SrcIP() != ep.SrcIP() || received.SrcIfidx() != ep.SrcIfidx() {
+						t.Errorf("packet %d source %s/%d, want %s/%d", i,
+							received.SrcIP(), received.SrcIfidx(), ep.SrcIP(), ep.SrcIfidx())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestStdNetBindOffloadReplySource(t *testing.T) {
+	bind := NewStdNetBind().(*StdNetBind)
+	fns, port, err := bind.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	if !bind.ipv4RxOffload {
+		t.Skip("UDP receive offload unavailable")
+	}
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind.ipv4.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	address := net.IPv4(127, 0, 0, 2)
+	if _, err := client.WriteToUDP([]byte("request"), &net.UDPAddr{IP: address, Port: int(port)}); err != nil {
+		t.Fatal(err)
+	}
+	bufs := make([][]byte, bind.BatchSize())
+	for i := range bufs {
+		bufs[i] = make([]byte, 512)
+	}
+	sizes, eps := make([]int, len(bufs)), make([]Endpoint, len(bufs))
+	n, err := fns[0](bufs, sizes, eps)
+	if err != nil || n != 1 {
+		t.Fatalf("receive: packets=%d error=%v", n, err)
+	}
+	if err := bind.Send([][]byte{[]byte("reply")}, eps[0]); err != nil {
+		t.Fatal(err)
+	}
+	var reply [32]byte
+	n, source, err := client.ReadFromUDP(reply[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reply[:n]) != "reply" || !source.IP.Equal(address) || source.Port != int(port) {
+		t.Fatalf("reply %q from %s, want reply from %s:%d", reply[:n], source, address, port)
+	}
+}
 
 func setSrc(ep *StdNetEndpoint, addr netip.Addr, ifidx int32) {
 	var buf []byte

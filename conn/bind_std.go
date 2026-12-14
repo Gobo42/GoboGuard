@@ -526,6 +526,8 @@ func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFu
 			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])
 			msgs[n].N = copied
 			msgs[n].Addr = msg.Addr
+			// Preserve packet info so replies use the received local address.
+			msgs[n].NN = copy(msgs[n].OOB[:cap(msgs[n].OOB)], msg.OOB[:msg.NN])
 			start = end
 			end += gsoSize
 			if end > msg.N {

@@ -1,6 +1,6 @@
 # Configure Goboguard
 
-This guide is for Linux administrators configuring Goboguard 0.3.0. It covers
+This guide is for Linux administrators configuring Goboguard 0.3.1. It covers
 interface credentials, routing and every outer-session tuning setting. For
 installation, see [Build and install](build.md); for service commands, see
 [Operate Goboguard](operations.md).

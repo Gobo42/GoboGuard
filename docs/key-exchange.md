@@ -67,8 +67,8 @@ Wrapper tests check key operations, malformed inputs, implicit rejection and
 concurrent close. An independent raw-wire responder checks both transcript
 schedules and traffic keys with its own key schedule. These
 checks supplement tamper/replay/lifecycle and paired-tunnel tests; they are not
-an independent security audit. Basic S9+ connectivity was verified after an Aruba UDP443 policy correction;
-v0.3.0 device execution and broader platform acceptance remain separate gates. Unverified
+an independent security audit. Basic v0.3.0 S9+ traffic is verified after an
+Aruba UDP443 policy correction. Broader platform acceptance remains pending. Unverified
 platform, deployment, performance and soak gates remain open.
 
 Version 0.2.1 replaces the OpenSSL provider used in 0.2.0 without changing

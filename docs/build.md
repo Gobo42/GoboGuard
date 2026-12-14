@@ -4,8 +4,9 @@ Goboguard is experimental software. Both ends require Goboguard;
 ordinary WireGuard peers cannot connect. The protocol has not had an independent
 security review or full platform validation. Earlier v0.2 builds passed a Debian
 13 amd64 deployment with startup/restart and live DNS/HTTPS egress tests.
-Version 0.3.0 has local verification; remote deployment and device checks remain
-pending.
+Version 0.3.1 includes the Linux UDP reply-source correction, verified locally
+and by owner-provided AU captures and tunnel pings. See the
+[release notes](release-notes-v0.3.1.md) for scope and remaining validation limits.
 
 After installation, follow the [Configuration guide](configuration.md) to
 create a server/client pair, then [Operate Goboguard](operations.md) to start,
@@ -78,8 +79,8 @@ and systemd. DNS settings require a resolvconf provider; default routes require
 nftables or iptables. Verify and extract the archive, then enter its root:
 
 ```sh
-sha256sum -c goboguard_0.3.0_linux_amd64_hybrid.tar.gz.sha256
-tar -xzf goboguard_0.3.0_linux_amd64_hybrid.tar.gz
+sha256sum -c goboguard_0.3.1_linux_amd64_hybrid.tar.gz.sha256
+tar -xzf goboguard_0.3.1_linux_amd64_hybrid.tar.gz
 cd goboguard
 sudo install -m 0755 bin/goboguard /usr/local/bin/goboguard
 sudo install -m 0755 bin/goboguard-config /usr/local/bin/goboguard-config
